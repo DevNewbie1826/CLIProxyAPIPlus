@@ -78,6 +78,28 @@ func IsAuthAccountRestricted(auth *Auth) bool {
 	return false
 }
 
+func authAccountUID(auth *Auth) string {
+	if auth == nil || auth.Metadata == nil {
+		return ""
+	}
+	for _, key := range []string{"uid", "user_id"} {
+		if v, ok := auth.Metadata[key].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// sameAuthAccountIdentity reports whether two auth records explicitly share the same
+// non-empty account UID (e.g. re-uploading a refreshed token for the same WorkBuddy account).
+func sameAuthAccountIdentity(a, b *Auth) bool {
+	uidA := authAccountUID(a)
+	uidB := authAccountUID(b)
+	return uidA != "" && uidA == uidB
+}
+
 // SyncDisabledStatusMetadata mirrors a disabled auth's StatusMessage into auth.Metadata
 // so every storage backend persists and restores restriction notices across restarts.
 func SyncDisabledStatusMetadata(auth *Auth) {

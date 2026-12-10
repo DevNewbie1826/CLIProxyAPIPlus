@@ -276,14 +276,48 @@ func workBuddyJSONCodeError(payload []byte) error {
 	return nil
 }
 
+// scanSSELines splits SSE streams on CRLF, LF, or standalone CR per WHATWG SSE rules.
+func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	if atEOF && len(data) == 0 {
+		return 0, nil, nil
+	}
+	for i := 0; i < len(data); i++ {
+		if data[i] == '\n' {
+			return i + 1, data[:i], nil
+		}
+		if data[i] == '\r' {
+			if i+1 < len(data) {
+				if data[i+1] == '\n' {
+					return i + 2, data[:i], nil
+				}
+				return i + 1, data[:i], nil
+			}
+			if atEOF {
+				return i + 1, data[:i], nil
+			}
+			return 0, nil, nil
+		}
+	}
+	if atEOF {
+		return len(data), data, nil
+	}
+	return 0, nil, nil
+}
+
+func stripUTF8BOM(b []byte) []byte {
+	return bytes.TrimPrefix(b, []byte{0xEF, 0xBB, 0xBF})
+}
+
 func workBuddyResponsePayloadError(body []byte) error {
-	trimmed := bytes.TrimSpace(body)
+	trimmed := bytes.TrimSpace(stripUTF8BOM(body))
 	if len(trimmed) == 0 {
 		return nil
 	}
 	if err := workBuddyJSONCodeError(trimmed); err != nil {
 		return err
 	}
+	normalized := bytes.ReplaceAll(trimmed, []byte("\r\n"), []byte("\n"))
+	normalized = bytes.ReplaceAll(normalized, []byte("\r"), []byte("\n"))
 	var eventData [][]byte
 	flush := func() error {
 		if len(eventData) == 0 {
@@ -296,8 +330,7 @@ func workBuddyResponsePayloadError(body []byte) error {
 		}
 		return workBuddyJSONCodeError(joined)
 	}
-	for _, rawLine := range bytes.Split(trimmed, []byte("\n")) {
-		line := bytes.TrimRight(rawLine, "\r")
+	for _, line := range bytes.Split(normalized, []byte("\n")) {
 		if len(bytes.TrimSpace(line)) == 0 {
 			if err := flush(); err != nil {
 				return err
@@ -326,9 +359,10 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 	}
 	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayloadSource, true)
 	translated := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
-	translated, _ = helps.ScrubWorkBuddyBlockedTokens(translated)
+	beforeOverrides := translated
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	translated = applyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", translated, originalTranslated, requestedModel)
+	translated, _ = helps.ScrubWorkBuddyBlockedTokensPreservingOverrides(beforeOverrides, translated)
 	var supportedEfforts []string
 	defaultEffort := ""
 	if modelInfo := registry.LookupModelInfo(baseModel, workBuddyAuthType); modelInfo != nil && strings.EqualFold(modelInfo.Type, workBuddyAuthType) && modelInfo.Thinking != nil {
@@ -479,11 +513,13 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 
 		scanner := bufio.NewScanner(httpResp.Body)
 		scanner.Buffer(nil, maxScannerBufferSize)
+		scanner.Split(scanSSELines)
 		var param any
 		var sseLines [][]byte
 		var jsonBuf bytes.Buffer
 		inPlainJSON := false
 		sawAny := false
+		downstreamCanceled := false
 
 		flushSSE := func() bool {
 			if len(sseLines) == 0 {
@@ -508,19 +544,27 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 					}
 				}
 			}
-			for _, l := range sseLines {
-				if detail, ok := parseOpenAIStreamUsage(l); ok {
-					reporter.publish(ctx, detail)
-				}
-				if !bytes.HasPrefix(l, []byte("data:")) {
-					continue
-				}
-				chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, bytes.Clone(l), &param)
-				for i := range chunks {
-					select {
-					case out <- cliproxyexecutor.StreamChunk{Payload: []byte(chunks[i])}:
-					case <-ctx.Done():
-						return false
+			if !downstreamCanceled {
+				for _, l := range sseLines {
+					if detail, ok := parseOpenAIStreamUsage(l); ok {
+						reporter.publish(ctx, detail)
+					}
+					if !bytes.HasPrefix(l, []byte("data:")) {
+						continue
+					}
+					chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, bytes.Clone(l), &param)
+					for i := range chunks {
+						select {
+						case out <- cliproxyexecutor.StreamChunk{Payload: []byte(chunks[i])}:
+						case <-ctx.Done():
+							downstreamCanceled = true
+						}
+						if downstreamCanceled {
+							break
+						}
+					}
+					if downstreamCanceled {
+						break
 					}
 				}
 			}
@@ -529,7 +573,10 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		}
 
 		for scanner.Scan() {
-			line := bytes.Clone(bytes.TrimRight(scanner.Bytes(), "\r"))
+			line := bytes.Clone(scanner.Bytes())
+			if !sawAny {
+				line = stripUTF8BOM(line)
+			}
 			appendAPIResponseChunk(ctx, e.cfg, line)
 			trimmedLine := bytes.TrimSpace(line)
 			if !sawAny {

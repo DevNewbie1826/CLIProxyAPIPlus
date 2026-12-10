@@ -4,7 +4,7 @@ import (
 	"context"
 	"net/http"
 	"strings"
-	"sync"
+	"sync/atomic"
 	"time"
 
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -143,7 +143,7 @@ func (m *Manager) recordCanceledUpstreamCooldown(ctx context.Context, auth *Auth
 	m.recordExecutionResult(context.WithoutCancel(ctx), result, auth, ephemeral)
 }
 
-func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64) *cliproxyexecutor.StreamResult {
+func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, resultModel, routeModel string, headers http.Header, buffered []cliproxyexecutor.StreamChunk, remaining <-chan cliproxyexecutor.StreamChunk, aliasResult OAuthModelAliasResult, ephemeralResult bool, opts cliproxyexecutor.Options, executionSeq uint64, restrictedRecorded *atomic.Bool) *cliproxyexecutor.StreamResult {
 	out := make(chan cliproxyexecutor.StreamChunk)
 	streamStart := time.Now()
 	go func() {
@@ -165,7 +165,9 @@ func (m *Manager) wrapStreamResult(ctx context.Context, auth *Auth, provider, re
 				result.RetryAfter = retryAfterFromError(chunk.Err)
 				result.CredentialScope = isCredentialScopedError(chunk.Err)
 				applyRequestScopedActionToResult(action, okAction, &result)
-				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				if !IsAccountRestrictedError(chunk.Err) || restrictedRecorded == nil || restrictedRecorded.CompareAndSwap(false, true) {
+					m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				}
 			}
 			if !forward {
 				return false
@@ -268,13 +270,13 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 		ctx = syncMetadataSessionToContext(ctx, execOpts.Metadata)
 		executionSeq := m.nextExecutionSeq()
 		startStream := time.Now()
-		var restrictedOnce sync.Once
+		var restrictedRecorded atomic.Bool
 		streamAuth := auth
 		streamSeq := executionSeq
 		execStreamCtx := WithAccountRestrictedObserver(ctx, func(errRestricted error) {
-			restrictedOnce.Do(func() {
+			if restrictedRecorded.CompareAndSwap(false, true) {
 				m.recordCanceledUpstreamCooldown(ctx, streamAuth, provider, resultModel, routeModel, execOpts, errRestricted, ephemeralResult, streamSeq)
-			})
+			}
 		})
 		streamResult, errStream := executor.ExecuteStream(execStreamCtx, auth, execReq, execOpts)
 		errStream = markUpstreamExecutionAttemptFromContext(ctx, errStream)
@@ -298,13 +300,13 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					ctx = syncMetadataSessionToContext(ctx, execOpts.Metadata)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
-					var retryRestrictedOnce sync.Once
+					restrictedRecorded.Store(false)
 					retryAuth := auth
 					retrySeq := executionSeq
 					retryStreamCtx := WithAccountRestrictedObserver(ctx, func(errRestricted error) {
-						retryRestrictedOnce.Do(func() {
+						if restrictedRecorded.CompareAndSwap(false, true) {
 							m.recordCanceledUpstreamCooldown(ctx, retryAuth, provider, resultModel, routeModel, execOpts, errRestricted, ephemeralResult, retrySeq)
-						})
+						}
 					})
 					streamResult, errStream = executor.ExecuteStream(retryStreamCtx, auth, execReq, execOpts)
 					errStream = markUpstreamExecutionAttemptFromContext(ctx, errStream)
@@ -385,13 +387,13 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					ctx = newUpstreamAttemptContext(ctx)
 					executionSeq = m.nextExecutionSeq()
 					startRetry := time.Now()
-					var bootstrapRetryRestrictedOnce sync.Once
+					restrictedRecorded.Store(false)
 					bootstrapRetryAuth := auth
 					bootstrapRetrySeq := executionSeq
 					bootstrapRetryCtx := WithAccountRestrictedObserver(ctx, func(errRestricted error) {
-						bootstrapRetryRestrictedOnce.Do(func() {
+						if restrictedRecorded.CompareAndSwap(false, true) {
 							m.recordCanceledUpstreamCooldown(ctx, bootstrapRetryAuth, provider, resultModel, routeModel, execOpts, errRestricted, ephemeralResult, bootstrapRetrySeq)
-						})
+						}
 					})
 					retryStream, retryErr := executor.ExecuteStream(bootstrapRetryCtx, auth, execReq, execOpts)
 					retryErr = markUpstreamExecutionAttemptFromContext(ctx, retryErr)
@@ -439,7 +441,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 					result.CredentialScope = true
 				}
 				applyRequestScopedActionToResult(action, okAction, &result)
-				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				if !IsAccountRestrictedError(bootstrapErr) || restrictedRecorded.CompareAndSwap(false, true) {
+					m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				}
 				discardStreamChunks(streamResult.Chunks)
 				if isRequestScopedStop(action, okAction) {
 					return nil, wrapRequestStopError(bootstrapErr)
@@ -458,7 +462,9 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 				if isCredentialScopedError(bootstrapErr) {
 					result.CredentialScope = true
 				}
-				m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				if !IsAccountRestrictedError(bootstrapErr) || restrictedRecorded.CompareAndSwap(false, true) {
+					m.recordExecutionResult(ctx, result, auth, ephemeralResult)
+				}
 				discardStreamChunks(streamResult.Chunks)
 				return nil, bootstrapErr
 			}
@@ -513,7 +519,7 @@ func (m *Manager) executeStreamWithModelPool(ctx context.Context, executor Provi
 			remaining = closedCh
 		}
 		attemptAliasResult := resolveAttemptAliasResult(routing, auth, routeModel, execModel, aliasResult)
-		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, routeModel, streamResult.Headers, buffered, remaining, attemptAliasResult, ephemeralResult, execOpts, executionSeq), nil
+		return m.wrapStreamResult(ctx, auth.Clone(), provider, resultModel, routeModel, streamResult.Headers, buffered, remaining, attemptAliasResult, ephemeralResult, execOpts, executionSeq, &restrictedRecorded), nil
 	}
 	if lastErr == nil {
 		lastErr = &Error{Code: "auth_not_found", Message: "no upstream model available"}
