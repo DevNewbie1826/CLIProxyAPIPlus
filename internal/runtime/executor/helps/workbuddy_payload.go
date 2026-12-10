@@ -188,14 +188,103 @@ func scrubWorkBuddyBlockedTokens(obj map[string]any) bool {
 				if !ok {
 					continue
 				}
-				if args, ok := fn["arguments"].(string); ok && strings.Contains(args, "11128") {
-					fn["arguments"] = strings.ReplaceAll(args, "11128", "11-128")
-					changed = true
+				if args, ok := fn["arguments"].(string); ok {
+					if scrubbed, mod := scrubWorkBuddyToolArguments(args); mod {
+						fn["arguments"] = scrubbed
+						changed = true
+					}
 				}
 			}
 		}
 	}
 	return changed
+}
+
+func scrubStandalone11128(s string) (string, bool) {
+	if !strings.Contains(s, "11128") {
+		return s, false
+	}
+	var b strings.Builder
+	changed := false
+	for i := 0; i < len(s); {
+		idx := strings.Index(s[i:], "11128")
+		if idx < 0 {
+			if changed {
+				b.WriteString(s[i:])
+			}
+			break
+		}
+		pos := i + idx
+		end := pos + 5
+		prevDigit := pos > 0 && s[pos-1] >= '0' && s[pos-1] <= '9'
+		nextDigit := end < len(s) && s[end] >= '0' && s[end] <= '9'
+		if !prevDigit && !nextDigit {
+			if !changed {
+				b.Grow(len(s) + 8)
+				b.WriteString(s[:pos])
+				changed = true
+			} else {
+				b.WriteString(s[i:pos])
+			}
+			b.WriteString("11-128")
+			i = end
+			continue
+		}
+		if changed {
+			b.WriteString(s[i:end])
+		}
+		i = end
+	}
+	if !changed {
+		return s, false
+	}
+	return b.String(), true
+}
+
+func scrubJSONStrings11128(v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		return scrubStandalone11128(typed)
+	case []any:
+		changed := false
+		for i, item := range typed {
+			if next, mod := scrubJSONStrings11128(item); mod {
+				typed[i] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		for k, val := range typed {
+			if next, mod := scrubJSONStrings11128(val); mod {
+				typed[k] = next
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return v, false
+	}
+}
+
+func scrubWorkBuddyToolArguments(raw string) (string, bool) {
+	if !strings.Contains(raw, "11128") {
+		return raw, false
+	}
+	var parsed any
+	if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+		scrubbed, mod := scrubJSONStrings11128(parsed)
+		if !mod {
+			return raw, false
+		}
+		encoded, errMarshal := json.Marshal(scrubbed)
+		if errMarshal != nil {
+			return raw, false
+		}
+		return string(encoded), true
+	}
+	return scrubStandalone11128(raw)
 }
 
 func scrubWorkBuddyMessageField(msg map[string]any, key string) bool {
@@ -205,11 +294,11 @@ func scrubWorkBuddyMessageField(msg map[string]any, key string) bool {
 	}
 	switch typed := val.(type) {
 	case string:
-		if !strings.Contains(typed, "11128") {
-			return false
+		if scrubbed, mod := scrubStandalone11128(typed); mod {
+			msg[key] = scrubbed
+			return true
 		}
-		msg[key] = strings.ReplaceAll(typed, "11128", "11-128")
-		return true
+		return false
 	case []any:
 		changed := false
 		for _, item := range typed {
@@ -218,9 +307,11 @@ func scrubWorkBuddyMessageField(msg map[string]any, key string) bool {
 				continue
 			}
 			for _, textKey := range []string{"text", "content"} {
-				if text, ok := part[textKey].(string); ok && strings.Contains(text, "11128") {
-					part[textKey] = strings.ReplaceAll(text, "11128", "11-128")
-					changed = true
+				if text, ok := part[textKey].(string); ok {
+					if scrubbed, mod := scrubStandalone11128(text); mod {
+						part[textKey] = scrubbed
+						changed = true
+					}
 				}
 			}
 		}

@@ -22,12 +22,12 @@ import (
 )
 
 const (
-	// BaseURL is the official CodeBuddy/WorkBuddy global service boundary (CLI 2.190.0).
+	// BaseURL is the official CodeBuddy/WorkBuddy global service boundary (CLI 2.191.0).
 	BaseURL = "https://www.codebuddy.ai"
 	// DefaultDomain is the global account domain sent in X-Domain.
 	DefaultDomain = "www.codebuddy.ai"
 	// CLIVersion matches the captured official @tencent-ai/codebuddy-code release.
-	CLIVersion = "2.190.0"
+	CLIVersion = "2.191.0"
 	// UserAgent identifies official CLI chat/model/auth requests.
 	UserAgent = "CLI/" + CLIVersion + " CodeBuddy/" + CLIVersion
 	// AuthUserAgent identifies the OAuth device-authorization requests.

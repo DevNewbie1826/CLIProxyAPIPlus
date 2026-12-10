@@ -38,7 +38,7 @@ const (
 var workBuddyBaseURL = workbuddy.BaseURL
 
 // workBuddyCapturedCLIHeaders are the constant headers captured from official
-// @tencent-ai/codebuddy-code 2.190.0 logged in with OAuth (Bearer only).
+// @tencent-ai/codebuddy-code 2.191.0 logged in with OAuth (Bearer only).
 var workBuddyCapturedCLIHeaders = map[string]string{
 	"Accept":                      "application/json",
 	"Content-Type":                "application/json",
@@ -128,7 +128,7 @@ func (e *WorkBuddyExecutor) HttpRequest(ctx context.Context, auth *cliproxyauth.
 	return httpClient.Do(httpReq)
 }
 
-// applyHeaders applies the official CodeBuddy CLI 2.190.0 OAuth request headers (Bearer only).
+// applyHeaders applies the official CodeBuddy CLI 2.191.0 OAuth request headers (Bearer only).
 func (e *WorkBuddyExecutor) applyHeaders(req *http.Request, accessToken, userID, enterpriseID, domain string) {
 	if req == nil {
 		return
@@ -264,6 +264,42 @@ func workBuddyHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxy
 	return helps.NewProxyAwareNoCompressionHTTPClient(ctx, cfg, auth, 0)
 }
 
+func workBuddyJSONCodeError(payload []byte) error {
+	if code, ok := parseWorkBuddyNumericCode(payload); ok {
+		switch code {
+		case workBuddyCodeRestricted:
+			return workBuddyUpstreamError(http.StatusForbidden, "application/json", payload)
+		case workBuddyCodeShapeBlocked:
+			return workBuddyUpstreamError(http.StatusBadRequest, "application/json", payload)
+		}
+	}
+	return nil
+}
+
+func workBuddyResponsePayloadError(body []byte) error {
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	if err := workBuddyJSONCodeError(trimmed); err != nil {
+		return err
+	}
+	for _, line := range bytes.Split(trimmed, []byte("\n")) {
+		line = bytes.TrimSpace(line)
+		if !bytes.HasPrefix(line, []byte("data:")) {
+			continue
+		}
+		payload := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+		if len(payload) == 0 || bytes.Equal(payload, []byte("[DONE]")) {
+			continue
+		}
+		if err := workBuddyJSONCodeError(payload); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // translatePayload normalizes the client payload for the WorkBuddy upstream.
 func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyexecutor.Request, opts cliproxyexecutor.Options, baseModel string) ([]byte, error) {
 	from := opts.SourceFormat
@@ -275,8 +311,6 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 	}
 	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayloadSource, true)
 	translated := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	translated = applyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", translated, originalTranslated, requestedModel)
 	var supportedEfforts []string
 	defaultEffort := ""
 	if modelInfo := registry.LookupModelInfo(baseModel, workBuddyAuthType); modelInfo != nil && strings.EqualFold(modelInfo.Type, workBuddyAuthType) && modelInfo.Thinking != nil {
@@ -284,7 +318,10 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 		defaultEffort = modelInfo.Thinking.DefaultEffort
 	}
 	translated, _ = helps.NormalizeWorkBuddyPayload(translated, supportedEfforts, defaultEffort)
-	return ensureWorkBuddySystemMessage(translated), nil
+	translated = ensureWorkBuddySystemMessage(translated)
+	requestedModel := payloadRequestedModel(opts, req.Model)
+	translated = applyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", translated, originalTranslated, requestedModel)
+	return translated, nil
 }
 
 // ensureWorkBuddySystemMessage prepends the neutral system message the WorkBuddy
@@ -351,6 +388,9 @@ func (e *WorkBuddyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 		return resp, err
 	}
 	appendAPIResponseChunk(ctx, e.cfg, body)
+	if errCode := workBuddyResponsePayloadError(body); errCode != nil {
+		return resp, errCode
+	}
 	aggregatedBody, usageDetail, err := aggregateOpenAIChatCompletionStream(body)
 	if err != nil {
 		recordAPIResponseError(ctx, e.cfg, err)
@@ -416,10 +456,27 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		for scanner.Scan() {
 			line := scanner.Bytes()
 			appendAPIResponseChunk(ctx, e.cfg, line)
+			trimmedLine := bytes.TrimSpace(line)
+			if len(trimmedLine) == 0 {
+				continue
+			}
+			checkPayload := trimmedLine
+			if bytes.HasPrefix(trimmedLine, []byte("data:")) {
+				checkPayload = bytes.TrimSpace(bytes.TrimPrefix(trimmedLine, []byte("data:")))
+			}
+			if len(checkPayload) > 0 && !bytes.Equal(checkPayload, []byte("[DONE]")) {
+				if errCode := workBuddyJSONCodeError(checkPayload); errCode != nil {
+					select {
+					case out <- cliproxyexecutor.StreamChunk{Err: errCode}:
+					case <-ctx.Done():
+					}
+					return
+				}
+			}
 			if detail, ok := parseOpenAIStreamUsage(line); ok {
 				reporter.publish(ctx, detail)
 			}
-			if len(line) == 0 || !bytes.HasPrefix(line, []byte("data:")) {
+			if !bytes.HasPrefix(line, []byte("data:")) {
 				continue
 			}
 			chunks := sdktranslator.TranslateStream(ctx, to, from, req.Model, opts.OriginalRequest, translated, bytes.Clone(line), &param)
@@ -486,6 +543,13 @@ func (e *WorkBuddyExecutor) chatRequest(ctx context.Context, auth *cliproxyauth.
 func (e *WorkBuddyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {
 	if auth == nil {
 		return nil, fmt.Errorf("workbuddy: missing auth")
+	}
+	if auth.Disabled || auth.Status == cliproxyauth.StatusDisabled {
+		return nil, &cliproxyauth.Error{
+			Code:       cliproxyauth.ErrorCodeAccountRestricted,
+			Message:    cliproxyauth.AccountRestrictedMessage,
+			HTTPStatus: http.StatusForbidden,
+		}
 	}
 	refreshToken := metaStringValue(auth.Metadata, "refresh_token")
 	if refreshToken == "" {

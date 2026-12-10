@@ -728,8 +728,12 @@ func isStaleExecutionResult(result Result, current *Auth) bool {
 	if current == nil {
 		return false
 	}
-	staleVersion := result.CredentialVersion < current.CredentialVersion && (result.CredentialVersion > 0 || current.CredentialVersion > 1)
 	staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < current.RegistrationEpoch
+	if result.Error != nil && result.Error.Code == ErrorCodeAccountRestricted {
+		// Account-level permanent restriction applies across token refreshes within the same epoch.
+		return staleEpoch
+	}
+	staleVersion := result.CredentialVersion < current.CredentialVersion && (result.CredentialVersion > 0 || current.CredentialVersion > 1)
 	return staleVersion || staleEpoch
 }
 

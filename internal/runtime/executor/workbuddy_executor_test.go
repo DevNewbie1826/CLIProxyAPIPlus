@@ -121,7 +121,7 @@ func TestWorkBuddyExecutorUsesOfficialCLIWireHeadersAndV2Path(t *testing.T) {
 	}
 	for k := range wantExactKeys {
 		if gotHeaders.Get(k) == "" {
-			t.Errorf("missing expected CLI 2.190.0 header: %s", k)
+			t.Errorf("missing expected CLI 2.191.0 header: %s", k)
 		}
 	}
 	if !strings.Contains(string(resp.Payload), "ok") {
