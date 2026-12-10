@@ -189,7 +189,7 @@ func scrubWorkBuddyBlockedTokens(obj map[string]any) bool {
 					continue
 				}
 				if args, ok := fn["arguments"].(string); ok && strings.Contains(args, "11128") {
-					fn["arguments"] = strings.ReplaceAll(args, "11128", "1112\u200b8")
+					fn["arguments"] = strings.ReplaceAll(args, "11128", "11-128")
 					changed = true
 				}
 			}
@@ -208,7 +208,7 @@ func scrubWorkBuddyMessageField(msg map[string]any, key string) bool {
 		if !strings.Contains(typed, "11128") {
 			return false
 		}
-		msg[key] = strings.ReplaceAll(typed, "11128", "1112\u200b8")
+		msg[key] = strings.ReplaceAll(typed, "11128", "11-128")
 		return true
 	case []any:
 		changed := false
@@ -219,7 +219,7 @@ func scrubWorkBuddyMessageField(msg map[string]any, key string) bool {
 			}
 			for _, textKey := range []string{"text", "content"} {
 				if text, ok := part[textKey].(string); ok && strings.Contains(text, "11128") {
-					part[textKey] = strings.ReplaceAll(text, "11128", "1112\u200b8")
+					part[textKey] = strings.ReplaceAll(text, "11128", "11-128")
 					changed = true
 				}
 			}

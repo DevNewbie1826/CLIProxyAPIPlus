@@ -582,7 +582,7 @@ func (m *Manager) executeStreamWithRouteFallback(
 }
 
 func (m *Manager) shouldAllowRouteModelFallback(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || IsAccountRestrictedError(err) {
 		return false
 	}
 	switch statusCodeFromError(err) {

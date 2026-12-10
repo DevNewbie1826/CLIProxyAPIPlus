@@ -415,7 +415,7 @@ func TestNormalizeWorkBuddyPayloadScrubsBare11128(t *testing.T) {
 	if msgs[0]["role"] != "system" {
 		t.Fatalf("developer role = %#v, want system", msgs[0]["role"])
 	}
-	if !bytes.Contains([]byte(msgs[0]["content"].(string)), []byte("1112\u200b8")) {
+	if !bytes.Contains([]byte(msgs[0]["content"].(string)), []byte("11-128")) {
 		t.Fatalf("first content = %q, want scrubbed token", msgs[0]["content"])
 	}
 }

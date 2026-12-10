@@ -99,41 +99,59 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	return httpClient
 }
 
+var noCompressionTransportCache = NewTransportCache[string](DefaultTransportCacheCapacity)
+
 // NewProxyAwareNoCompressionHTTPClient builds a proxy-aware HTTP client with
 // Go's automatic Accept-Encoding: gzip injection disabled so outbound headers
-// match captured CLI wires exactly.
+// match captured CLI wires exactly while reusing cached transports across calls.
 func NewProxyAwareNoCompressionHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
 	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
 	proxyURL := effectiveProxyURL(ctx, cfg, auth)
-	var tr *http.Transport
-	if proxyURL != "" {
-		tr = buildProxyTransport(proxyURL)
-	}
-	if tr == nil {
-		if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
-			tr = def.Clone()
-		} else {
-			tr = &http.Transport{}
+	if proxyURL == "" && ctx != nil {
+		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
+			var transport http.RoundTripper = rt
+			if raw, ok := UnwrapStreamingIdleTimeout(rt).(*http.Transport); ok && raw != nil {
+				key := fmt.Sprintf("rt:%p", raw)
+				if cloned, err := noCompressionTransportCache.Get(key, func() (*http.Transport, error) {
+					c := raw.Clone()
+					c.DisableCompression = true
+					return c, nil
+				}); err == nil && cloned != nil {
+					transport = cloned
+				}
+			}
+			client := &http.Client{Transport: withStreamingIdleTimeout(transport)}
+			if timeout > 0 {
+				client.Timeout = timeout
+			}
+			return client
 		}
-		tuneHTTPTransport(tr)
-	} else {
-		tr = tr.Clone()
 	}
-	tr.DisableCompression = true
+	tr, err := noCompressionTransportCache.Get(proxyURL, func() (*http.Transport, error) {
+		var base *http.Transport
+		if proxyURL != "" {
+			base = buildProxyTransport(proxyURL)
+		}
+		if base == nil {
+			if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+				base = def.Clone()
+			} else {
+				base = &http.Transport{}
+			}
+			tuneHTTPTransport(base)
+		} else {
+			base = base.Clone()
+		}
+		base.DisableCompression = true
+		return base, nil
+	})
+	if err != nil || tr == nil {
+		tr = &http.Transport{DisableCompression: true}
+		tuneHTTPTransport(tr)
+	}
 	client := &http.Client{Transport: withStreamingIdleTimeout(tr)}
 	if timeout > 0 {
 		client.Timeout = timeout
-	}
-	if proxyURL == "" && ctx != nil {
-		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
-			if raw, ok := UnwrapStreamingIdleTimeout(rt).(*http.Transport); ok && raw != nil {
-				c := raw.Clone()
-				c.DisableCompression = true
-				client.Transport = withStreamingIdleTimeout(c)
-			} else {
-				client.Transport = withStreamingIdleTimeout(rt)
-			}
-		}
 	}
 	return client
 }
