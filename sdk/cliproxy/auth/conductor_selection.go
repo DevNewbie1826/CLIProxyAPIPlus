@@ -1628,7 +1628,7 @@ func (m *Manager) shouldRetryAfterErrorWithAttempted(ctx context.Context, opts c
 	if status == http.StatusOK {
 		return 0, false
 	}
-	if isRequestInvalidError(err) || isRequestStopError(err) {
+	if IsAccountRestrictedError(err) || isRequestInvalidError(err) || isRequestStopError(err) {
 		return 0, false
 	}
 	if m.HomeEnabled() {

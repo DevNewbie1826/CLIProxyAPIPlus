@@ -99,6 +99,45 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	return httpClient
 }
 
+// NewProxyAwareNoCompressionHTTPClient builds a proxy-aware HTTP client with
+// Go's automatic Accept-Encoding: gzip injection disabled so outbound headers
+// match captured CLI wires exactly.
+func NewProxyAwareNoCompressionHTTPClient(ctx context.Context, cfg *config.Config, auth *cliproxyauth.Auth, timeout time.Duration) (clientOut *http.Client) {
+	defer func() { clientOut = httptransport.Decorate(ctx, clientOut) }()
+	proxyURL := effectiveProxyURL(ctx, cfg, auth)
+	var tr *http.Transport
+	if proxyURL != "" {
+		tr = buildProxyTransport(proxyURL)
+	}
+	if tr == nil {
+		if def, ok := http.DefaultTransport.(*http.Transport); ok && def != nil {
+			tr = def.Clone()
+		} else {
+			tr = &http.Transport{}
+		}
+		tuneHTTPTransport(tr)
+	} else {
+		tr = tr.Clone()
+	}
+	tr.DisableCompression = true
+	client := &http.Client{Transport: withStreamingIdleTimeout(tr)}
+	if timeout > 0 {
+		client.Timeout = timeout
+	}
+	if proxyURL == "" && ctx != nil {
+		if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
+			if raw, ok := UnwrapStreamingIdleTimeout(rt).(*http.Transport); ok && raw != nil {
+				c := raw.Clone()
+				c.DisableCompression = true
+				client.Transport = withStreamingIdleTimeout(c)
+			} else {
+				client.Transport = withStreamingIdleTimeout(rt)
+			}
+		}
+	}
+	return client
+}
+
 // NewKiroProxyChainHTTPClient builds a Kiro-only ordered proxy chain. A
 // transport failure cools that proxy for 60 seconds and the next ready proxy
 // is attempted. Ported from kiro-lb src/upstream/http.rs (1581af9).

@@ -834,6 +834,30 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			} else {
 				clearAuthStateOnSuccess(auth, now)
 			}
+		} else if result.Error != nil && result.Error.Code == ErrorCodeAccountRestricted {
+			// Permanent account-level restriction (e.g. WorkBuddy 11140): disable the credential
+			// immediately across all models instead of applying a temporary payment_required cooldown.
+			auth.Disabled = true
+			auth.Status = StatusDisabled
+			auth.Unavailable = true
+			auth.StatusMessage = AccountRestrictedMessage
+			auth.LastError = cloneError(result.Error)
+			auth.NextRetryAfter = time.Time{}
+			auth.NextRefreshAfter = time.Time{}
+			auth.Quota.Exceeded = false
+			auth.Quota.Reason = ErrorCodeAccountRestricted
+			auth.Quota.NextRecoverAt = time.Time{}
+			result.CredentialScope = true
+			if modelKey != "" {
+				state := ensureModelState(auth, modelKey)
+				modelState = state
+				state.Unavailable = true
+				state.Status = StatusDisabled
+				state.StatusMessage = AccountRestrictedMessage
+				state.LastError = cloneError(result.Error)
+				state.NextRetryAfter = time.Time{}
+				state.UpdatedAt = now
+			}
 		} else {
 			if modelKey != "" {
 				if !shouldSkipCredentialCooldown(result.Error) {
@@ -1702,6 +1726,11 @@ func resultErrorFromError(err error) *Error {
 		resultErr.HTTPStatus = statusCodeFromError(err)
 	}
 	switch {
+	case IsAccountRestrictedError(err):
+		resultErr.Code = ErrorCodeAccountRestricted
+		if resultErr.Message == "" {
+			resultErr.Message = AccountRestrictedMessage
+		}
 	case isExplicitModelNotFoundError(err, ""):
 		if resultErr.Code == "" || resultErr.Code == requestScopedErrorCode {
 			resultErr.Code = "model_not_found"
@@ -2591,6 +2620,20 @@ func isRequestInvalidError(err error) bool {
 
 func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool) {
 	if auth == nil {
+		return
+	}
+	if resultErr != nil && resultErr.Code == ErrorCodeAccountRestricted {
+		auth.Disabled = true
+		auth.Status = StatusDisabled
+		auth.Unavailable = true
+		auth.StatusMessage = AccountRestrictedMessage
+		auth.LastError = cloneError(resultErr)
+		auth.NextRetryAfter = time.Time{}
+		auth.NextRefreshAfter = time.Time{}
+		auth.Quota.Exceeded = false
+		auth.Quota.Reason = ErrorCodeAccountRestricted
+		auth.Quota.NextRecoverAt = time.Time{}
+		auth.UpdatedAt = now
 		return
 	}
 	prevAuthRetryAfter := auth.NextRetryAfter

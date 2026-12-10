@@ -287,7 +287,7 @@ func (m *Manager) executeHomeOnce(ctx context.Context, providers []string, req c
 				}
 				continue
 			}
-			if isRequestInvalidError(errExecute) {
+			if IsAccountRestrictedError(errExecute) || isRequestInvalidError(errExecute) {
 				releaseAttempt()
 				selection.End("request_invalid")
 				return cliproxyexecutor.Response{}, errExecute

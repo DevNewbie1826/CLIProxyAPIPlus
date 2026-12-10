@@ -30,6 +30,29 @@ const transientTransportErrorCode = ErrorCodeTransientTransport
 // ErrorCodeForceCooldown marks failures that must enforce credential cooldown.
 const ErrorCodeForceCooldown = "force_cooldown"
 
+// ErrorCodeAccountRestricted marks permanent account-level restrictions (e.g.
+// WorkBuddy 11140) that must disable the credential immediately and never retry.
+const ErrorCodeAccountRestricted = "workbuddy_account_restricted"
+
+// AccountRestrictedMessage is surfaced to operators and sellers when an account is restricted.
+const AccountRestrictedMessage = "restricted, appeal via SUBMIT_FEEDBACK"
+
+// IsAccountRestrictedError reports whether err signals a permanent account restriction.
+func IsAccountRestrictedError(err error) bool {
+	if err == nil {
+		return false
+	}
+	type accountRestrictedProvider interface {
+		IsAccountRestricted() bool
+	}
+	var arp accountRestrictedProvider
+	if errors.As(err, &arp) && arp != nil && arp.IsAccountRestricted() {
+		return true
+	}
+	var authErr *Error
+	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAccountRestricted
+}
+
 // Error describes an authentication related failure in a provider agnostic format.
 type Error struct {
 	// Code is a short machine readable identifier.
