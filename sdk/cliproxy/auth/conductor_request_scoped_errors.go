@@ -187,12 +187,14 @@ func matchRequestScopedErrorAction(auth *Auth, err error, cfg *internalconfig.Co
 	if err == nil || IsAccountRestrictedError(err) {
 		return "", false
 	}
-	type requestScopedProvider interface {
-		IsRequestScoped() bool
-	}
-	var rsp requestScopedProvider
-	if errors.As(err, &rsp) && rsp != nil && rsp.IsRequestScoped() {
-		return "", false
+	if auth != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "workbuddy") {
+		type requestScopedProvider interface {
+			IsRequestScoped() bool
+		}
+		var rsp requestScopedProvider
+		if errors.As(err, &rsp) && rsp != nil && rsp.IsRequestScoped() {
+			return "", false
+		}
 	}
 	rules := extractRequestScopedErrorRules(auth, cfg)
 	if len(rules) == 0 {

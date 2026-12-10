@@ -714,7 +714,7 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 	if registrationEpoch != 0 && auth.RegistrationEpoch != registrationEpoch {
 		return nil, errors.New("auth registration changed before refresh")
 	}
-	if (auth.Disabled || auth.Status == StatusDisabled) && strings.EqualFold(strings.TrimSpace(auth.Provider), "workbuddy") {
+	if IsAuthAccountRestricted(auth) {
 		return nil, &Error{
 			Code:       ErrorCodeAccountRestricted,
 			Message:    AccountRestrictedMessage,

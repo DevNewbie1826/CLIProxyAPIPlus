@@ -1,6 +1,7 @@
 package helps
 
 import (
+	"bytes"
 	"encoding/json"
 	"strings"
 )
@@ -17,9 +18,42 @@ var workBuddyEffortRank = map[string]int{
 	"max":     6,
 }
 
-// NormalizeWorkBuddyPayload applies the WorkBuddy outbound compatibility pipeline.
-// Reference: Sliverkiss/workbuddy2api, internal/upstream/payload.go, tool_pairing.go, and thinking.go.
+// NormalizeWorkBuddyPayload applies the WorkBuddy outbound compatibility pipeline
+// including bare 11128 token scrubbing.
 func NormalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEffort string) ([]byte, bool) {
+	return normalizeWorkBuddyPayload(src, supportedEfforts, defaultEffort, true)
+}
+
+// NormalizeWorkBuddyPayloadWithoutScrub applies the WorkBuddy outbound compatibility
+// pipeline without scrubbing bare 11128 tokens (used when ScrubWorkBuddyBlockedTokens
+// already ran before operator payload overrides).
+func NormalizeWorkBuddyPayloadWithoutScrub(src []byte, supportedEfforts []string, defaultEffort string) ([]byte, bool) {
+	return normalizeWorkBuddyPayload(src, supportedEfforts, defaultEffort, false)
+}
+
+// ScrubWorkBuddyBlockedTokens scrubs standalone "11128" literals from user/assistant
+// message fields and JSON string values in tool arguments before payload overrides apply.
+func ScrubWorkBuddyBlockedTokens(src []byte) ([]byte, bool) {
+	if len(src) == 0 || !bytes.Contains(src, []byte("11128")) {
+		return src, false
+	}
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil {
+		return src, false
+	}
+	if !scrubWorkBuddyBlockedTokens(obj) {
+		return src, false
+	}
+	out, err := json.Marshal(obj)
+	if err != nil {
+		return src, false
+	}
+	return out, true
+}
+
+func normalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEffort string, scrubBlocked bool) ([]byte, bool) {
 	if len(src) == 0 {
 		return src, false
 	}
@@ -53,7 +87,9 @@ func NormalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEff
 	changed = injectWorkBuddyDeepSeekThinking(obj, defaultEffort) || changed
 	changed = normalizeWorkBuddyReasoningEffort(obj, supportedEfforts) || changed
 	changed = backfillWorkBuddyReasoningContent(obj) || changed
-	changed = scrubWorkBuddyBlockedTokens(obj) || changed
+	if scrubBlocked {
+		changed = scrubWorkBuddyBlockedTokens(obj) || changed
+	}
 
 	if !changed {
 		return src, false
@@ -273,7 +309,9 @@ func scrubWorkBuddyToolArguments(raw string) (string, bool) {
 		return raw, false
 	}
 	var parsed any
-	if err := json.Unmarshal([]byte(raw), &parsed); err == nil {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&parsed); err == nil {
 		scrubbed, mod := scrubJSONStrings11128(parsed)
 		if !mod {
 			return raw, false

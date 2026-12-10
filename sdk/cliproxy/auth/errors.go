@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,76 @@ func IsAccountRestrictedError(err error) bool {
 	}
 	var authErr *Error
 	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAccountRestricted
+}
+
+// IsAuthAccountRestricted reports whether auth was disabled due to an upstream
+// permanent account restriction (e.g. WorkBuddy 11140), as distinct from an
+// operator manually toggling an auth disabled.
+func IsAuthAccountRestricted(auth *Auth) bool {
+	if auth == nil {
+		return false
+	}
+	if auth.LastError != nil && auth.LastError.Code == ErrorCodeAccountRestricted {
+		return true
+	}
+	if auth.Quota.Reason == ErrorCodeAccountRestricted {
+		return true
+	}
+	if auth.Disabled && strings.Contains(auth.StatusMessage, AccountRestrictedMessage) {
+		return true
+	}
+	if auth.Disabled && auth.Metadata != nil {
+		if msg, ok := auth.Metadata["status_message"].(string); ok && strings.Contains(msg, AccountRestrictedMessage) {
+			return true
+		}
+	}
+	return false
+}
+
+// SyncDisabledStatusMetadata mirrors a disabled auth's StatusMessage into auth.Metadata
+// so every storage backend persists and restores restriction notices across restarts.
+func SyncDisabledStatusMetadata(auth *Auth) {
+	if auth == nil || auth.Metadata == nil {
+		return
+	}
+	if auth.Disabled && strings.TrimSpace(auth.StatusMessage) != "" {
+		auth.Metadata["status_message"] = strings.TrimSpace(auth.StatusMessage)
+	} else if !auth.Disabled {
+		delete(auth.Metadata, "status_message")
+	}
+}
+
+// RestoreDisabledStatusMessage restores StatusMessage on a disabled auth loaded from storage.
+func RestoreDisabledStatusMessage(auth *Auth, metadata map[string]any) {
+	if auth == nil || !auth.Disabled || metadata == nil {
+		return
+	}
+	if msg, ok := metadata["status_message"].(string); ok {
+		if trimmed := strings.TrimSpace(msg); trimmed != "" {
+			auth.StatusMessage = trimmed
+		}
+	}
+}
+
+type accountRestrictedObserverKey struct{}
+
+// WithAccountRestrictedObserver attaches a callback that records an upstream
+// permanent account restriction out-of-band even if the request context cancels.
+func WithAccountRestrictedObserver(ctx context.Context, fn func(error)) context.Context {
+	if ctx == nil || fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, accountRestrictedObserverKey{}, fn)
+}
+
+// NotifyAccountRestricted invokes any registered account-restriction observer on ctx.
+func NotifyAccountRestricted(ctx context.Context, err error) {
+	if ctx == nil || !IsAccountRestrictedError(err) {
+		return
+	}
+	if fn, ok := ctx.Value(accountRestrictedObserverKey{}).(func(error)); ok && fn != nil {
+		fn(err)
+	}
 }
 
 // Error describes an authentication related failure in a provider agnostic format.

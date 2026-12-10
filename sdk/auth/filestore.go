@@ -128,11 +128,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 				cliproxyauth.SyncPrimaryInfoMetadata(auth)
 			}
 			auth.Metadata["disabled"] = auth.Disabled
-			if auth.Disabled && strings.TrimSpace(auth.StatusMessage) != "" {
-				auth.Metadata["status_message"] = strings.TrimSpace(auth.StatusMessage)
-			} else if !auth.Disabled {
-				delete(auth.Metadata, "status_message")
-			}
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			if setter, ok := auth.Storage.(metadataSetter); ok {
 				setter.SetMetadata(auth.Metadata)
 			}
@@ -141,11 +137,7 @@ func (s *FileTokenStore) Save(ctx context.Context, auth *cliproxyauth.Auth) (str
 			}
 		case auth.Metadata != nil:
 			auth.Metadata["disabled"] = auth.Disabled
-			if auth.Disabled && strings.TrimSpace(auth.StatusMessage) != "" {
-				auth.Metadata["status_message"] = strings.TrimSpace(auth.StatusMessage)
-			} else if !auth.Disabled {
-				delete(auth.Metadata, "status_message")
-			}
+			cliproxyauth.SyncDisabledStatusMetadata(auth)
 			raw, errMarshal := json.Marshal(auth.Metadata)
 			if errMarshal != nil {
 				return "", fmt.Errorf("auth filestore: marshal metadata failed: %w", errMarshal)

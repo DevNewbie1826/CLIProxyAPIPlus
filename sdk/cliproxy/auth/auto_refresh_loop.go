@@ -392,27 +392,11 @@ func (l *authAutoRefreshLoop) remove(authID string) {
 	delete(l.index, authID)
 }
 
-func hasAccountRestrictedFailure(auth *Auth) bool {
-	if auth == nil {
-		return false
-	}
-	if auth.Disabled && strings.EqualFold(strings.TrimSpace(auth.Provider), "workbuddy") {
-		return true
-	}
-	if auth.LastError != nil && auth.LastError.Code == ErrorCodeAccountRestricted {
-		return true
-	}
-	if auth.Quota.Reason == ErrorCodeAccountRestricted {
-		return true
-	}
-	return auth.Disabled && strings.Contains(auth.StatusMessage, AccountRestrictedMessage)
-}
-
 func nextRefreshCheckAt(now time.Time, auth *Auth, interval time.Duration) (time.Time, bool) {
 	if auth == nil {
 		return time.Time{}, false
 	}
-	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || hasAccountRestrictedFailure(auth) {
+	if hasUnauthorizedAuthFailure(auth) || hasDisabledInvalidGrantFailure(auth) || IsAuthAccountRestricted(auth) {
 		return time.Time{}, false
 	}
 

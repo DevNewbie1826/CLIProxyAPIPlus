@@ -124,6 +124,7 @@ func (m *Manager) Register(ctx context.Context, auth *Auth) (*Auth, error) {
 	auth.RegistrationEpoch = m.authEpochs[auth.ID]
 	if existing, exists := m.auths[auth.ID]; exists && existing != nil {
 		auth.CredentialVersion = max(auth.CredentialVersion, existing.CredentialVersion) + 1
+		auth.AccountEpoch = max(auth.AccountEpoch, existing.AccountEpoch) + 1
 	} else if auth.CredentialVersion == 0 {
 		auth.CredentialVersion = 1
 	}
@@ -338,8 +339,12 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		existingVersion = 1
 	}
 	credChanged := CredentialsChanged(existing, auth)
+	auth.AccountEpoch = max(auth.AccountEpoch, existing.AccountEpoch)
 	if credChanged {
 		auth.CredentialVersion = max(auth.CredentialVersion, existingVersion) + 1
+		if mode != updateModeRefresh {
+			auth.AccountEpoch++
+		}
 	} else {
 		auth.CredentialVersion = existingVersion
 	}
@@ -550,8 +555,10 @@ func (m *Manager) Load(ctx context.Context) error {
 		auth.Generation = 1
 		if prev, exists := previousAuths[auth.ID]; exists && prev != nil {
 			auth.CredentialVersion = max(auth.CredentialVersion, prev.CredentialVersion)
+			auth.AccountEpoch = max(auth.AccountEpoch, prev.AccountEpoch)
 			if CredentialsChanged(prev, auth) {
 				auth.CredentialVersion++
+				auth.AccountEpoch++
 			}
 		}
 		if auth.CredentialVersion == 0 {

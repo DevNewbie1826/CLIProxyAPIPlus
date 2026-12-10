@@ -730,8 +730,9 @@ func isStaleExecutionResult(result Result, current *Auth) bool {
 	}
 	staleEpoch := result.RegistrationEpoch > 0 && result.RegistrationEpoch < current.RegistrationEpoch
 	if result.Error != nil && result.Error.Code == ErrorCodeAccountRestricted {
-		// Account-level permanent restriction applies across token refreshes within the same epoch.
-		return staleEpoch
+		// Account-level permanent restriction applies across same-account token refreshes,
+		// but never across re-registration or external credential replacement.
+		return staleEpoch || result.AccountEpoch < current.AccountEpoch
 	}
 	staleVersion := result.CredentialVersion < current.CredentialVersion && (result.CredentialVersion > 0 || current.CredentialVersion > 1)
 	return staleVersion || staleEpoch
@@ -845,6 +846,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			auth.Status = StatusDisabled
 			auth.Unavailable = true
 			auth.StatusMessage = AccountRestrictedMessage
+			SyncDisabledStatusMetadata(auth)
 			auth.LastError = cloneError(result.Error)
 			auth.NextRetryAfter = time.Time{}
 			auth.NextRefreshAfter = time.Time{}
