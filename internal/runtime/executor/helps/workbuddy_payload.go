@@ -3,7 +3,6 @@ package helps
 import (
 	"bytes"
 	"encoding/json"
-	"reflect"
 	"strings"
 )
 
@@ -32,95 +31,26 @@ func NormalizeWorkBuddyPayloadWithoutScrub(src []byte, supportedEfforts []string
 	return normalizeWorkBuddyPayload(src, supportedEfforts, defaultEffort, false)
 }
 
-// ScrubWorkBuddyBlockedTokensPreservingOverrides scrubs standalone "11128" literals from
-// fields in after that were not modified by payload config overrides (compared against before).
-func ScrubWorkBuddyBlockedTokensPreservingOverrides(before, after []byte) ([]byte, bool) {
-	if len(after) == 0 || !bytes.Contains(after, []byte("11128")) {
-		return after, false
+// ScrubWorkBuddyBlockedTokens scrubs standalone "11128" literals from user/assistant
+// message fields and JSON string values in tool arguments.
+func ScrubWorkBuddyBlockedTokens(src []byte) ([]byte, bool) {
+	if len(src) == 0 || !bytes.Contains(src, []byte("11128")) {
+		return src, false
 	}
-	var afterObj map[string]any
-	decAfter := json.NewDecoder(bytes.NewReader(after))
-	decAfter.UseNumber()
-	if err := decAfter.Decode(&afterObj); err != nil {
-		return after, false
+	var obj map[string]any
+	dec := json.NewDecoder(bytes.NewReader(src))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil {
+		return src, false
 	}
-	var beforeMsgs []any
-	if len(before) > 0 {
-		var beforeObj map[string]any
-		decBefore := json.NewDecoder(bytes.NewReader(before))
-		decBefore.UseNumber()
-		if err := decBefore.Decode(&beforeObj); err == nil {
-			beforeMsgs, _ = beforeObj["messages"].([]any)
-		}
+	if !scrubWorkBuddyBlockedTokens(obj) {
+		return src, false
 	}
-	if !scrubWorkBuddyBlockedTokensCompared(afterObj, beforeMsgs) {
-		return after, false
-	}
-	out, err := json.Marshal(afterObj)
+	out, err := json.Marshal(obj)
 	if err != nil {
-		return after, false
+		return src, false
 	}
 	return out, true
-}
-
-func scrubWorkBuddyBlockedTokensCompared(obj map[string]any, beforeMsgs []any) bool {
-	messages, ok := obj["messages"].([]any)
-	if !ok {
-		return false
-	}
-	changed := false
-	for i, raw := range messages {
-		msg, ok := raw.(map[string]any)
-		if !ok {
-			continue
-		}
-		var origMsg map[string]any
-		if i < len(beforeMsgs) {
-			origMsg, _ = beforeMsgs[i].(map[string]any)
-		}
-		for _, field := range []string{"content", "reasoning_content", "reasoning"} {
-			if origMsg != nil && !reflect.DeepEqual(msg[field], origMsg[field]) {
-				continue
-			}
-			if scrubWorkBuddyMessageField(msg, field) {
-				changed = true
-			}
-		}
-		if toolCalls, ok := msg["tool_calls"].([]any); ok {
-			var origTCs []any
-			if origMsg != nil {
-				origTCs, _ = origMsg["tool_calls"].([]any)
-			}
-			for j, rawTC := range toolCalls {
-				tc, ok := rawTC.(map[string]any)
-				if !ok {
-					continue
-				}
-				fn, ok := tc["function"].(map[string]any)
-				if !ok {
-					continue
-				}
-				args, ok := fn["arguments"].(string)
-				if !ok {
-					continue
-				}
-				if j < len(origTCs) {
-					if origTC, ok := origTCs[j].(map[string]any); ok {
-						if origFn, ok := origTC["function"].(map[string]any); ok {
-							if origArgs, ok := origFn["arguments"].(string); ok && origArgs != args {
-								continue
-							}
-						}
-					}
-				}
-				if scrubbed, mod := scrubWorkBuddyToolArguments(args); mod {
-					fn["arguments"] = scrubbed
-					changed = true
-				}
-			}
-		}
-	}
-	return changed
 }
 
 func normalizeWorkBuddyPayload(src []byte, supportedEfforts []string, defaultEffort string, scrubBlocked bool) ([]byte, bool) {

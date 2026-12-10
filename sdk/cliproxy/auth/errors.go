@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -86,6 +87,21 @@ func authAccountUID(auth *Auth) string {
 		if v, ok := auth.Metadata[key].(string); ok {
 			if trimmed := strings.TrimSpace(v); trimmed != "" {
 				return trimmed
+			}
+		}
+	}
+	if accessToken, ok := auth.Metadata["access_token"].(string); ok && accessToken != "" {
+		parts := strings.Split(accessToken, ".")
+		if len(parts) >= 2 {
+			if payload, err := base64.RawURLEncoding.DecodeString(parts[1]); err == nil {
+				var claims struct {
+					Sub string `json:"sub"`
+				}
+				if err := json.Unmarshal(payload, &claims); err == nil {
+					if trimmed := strings.TrimSpace(claims.Sub); trimmed != "" {
+						return trimmed
+					}
+				}
 			}
 		}
 	}

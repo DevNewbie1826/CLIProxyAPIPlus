@@ -276,32 +276,40 @@ func workBuddyJSONCodeError(payload []byte) error {
 	return nil
 }
 
-// scanSSELines splits SSE streams on CRLF, LF, or standalone CR per WHATWG SSE rules.
-func scanSSELines(data []byte, atEOF bool) (advance int, token []byte, err error) {
-	if atEOF && len(data) == 0 {
-		return 0, nil, nil
-	}
-	for i := 0; i < len(data); i++ {
-		if data[i] == '\n' {
-			return i + 1, data[:i], nil
-		}
-		if data[i] == '\r' {
-			if i+1 < len(data) {
-				if data[i+1] == '\n' {
-					return i + 2, data[:i], nil
+// readSSELine reads one SSE line terminated by CR, LF, or CRLF immediately upon
+// encountering CR or LF (without blocking for a lookahead byte after CR), matching
+// WHATWG SSE incremental parsing on open connections.
+func readSSELine(br *bufio.Reader, prevCR *bool, maxLen int) ([]byte, bool, error) {
+	var line []byte
+	for {
+		b, err := br.ReadByte()
+		if err != nil {
+			if err == io.EOF {
+				if len(line) > 0 {
+					return line, true, nil
 				}
-				return i + 1, data[:i], nil
+				return nil, false, nil
 			}
-			if atEOF {
-				return i + 1, data[:i], nil
-			}
-			return 0, nil, nil
+			return line, len(line) > 0, err
 		}
+		if *prevCR {
+			*prevCR = false
+			if b == '\n' {
+				continue
+			}
+		}
+		if b == '\r' {
+			*prevCR = true
+			return line, true, nil
+		}
+		if b == '\n' {
+			return line, true, nil
+		}
+		if maxLen > 0 && len(line) >= maxLen {
+			return line, false, bufio.ErrTooLong
+		}
+		line = append(line, b)
 	}
-	if atEOF {
-		return len(data), data, nil
-	}
-	return 0, nil, nil
 }
 
 func stripUTF8BOM(b []byte) []byte {
@@ -359,10 +367,9 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 	}
 	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayloadSource, true)
 	translated := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
-	beforeOverrides := translated
+	scrubbed, _ := helps.ScrubWorkBuddyBlockedTokens(translated)
 	requestedModel := payloadRequestedModel(opts, req.Model)
-	translated = applyPayloadConfigWithRoot(e.cfg, baseModel, to.String(), "", translated, originalTranslated, requestedModel)
-	translated, _ = helps.ScrubWorkBuddyBlockedTokensPreservingOverrides(beforeOverrides, translated)
+	translated = helps.ApplyPayloadConfigWithRootAndMirror(e.cfg, baseModel, to.String(), "", translated, scrubbed, originalTranslated, requestedModel, "")
 	var supportedEfforts []string
 	defaultEffort := ""
 	if modelInfo := registry.LookupModelInfo(baseModel, workBuddyAuthType); modelInfo != nil && strings.EqualFold(modelInfo.Type, workBuddyAuthType) && modelInfo.Thinking != nil {
@@ -511,9 +518,8 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 			}
 		}
 
-		scanner := bufio.NewScanner(httpResp.Body)
-		scanner.Buffer(nil, maxScannerBufferSize)
-		scanner.Split(scanSSELines)
+		br := bufio.NewReaderSize(httpResp.Body, 64*1024)
+		prevCR := false
 		var param any
 		var sseLines [][]byte
 		var jsonBuf bytes.Buffer
@@ -572,45 +578,57 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 			return true
 		}
 
-		for scanner.Scan() {
-			line := bytes.Clone(scanner.Bytes())
-			if !sawAny {
-				line = stripUTF8BOM(line)
-			}
-			appendAPIResponseChunk(ctx, e.cfg, line)
-			trimmedLine := bytes.TrimSpace(line)
-			if !sawAny {
-				if len(trimmedLine) == 0 {
-					continue
+		var errScan error
+		for {
+			line, hasLine, readErr := readSSELine(br, &prevCR, maxScannerBufferSize)
+			if hasLine {
+				if !sawAny {
+					line = stripUTF8BOM(line)
 				}
-				sawAny = true
-				if trimmedLine[0] == '{' {
-					inPlainJSON = true
+				appendAPIResponseChunk(ctx, e.cfg, line)
+				trimmedLine := bytes.TrimSpace(line)
+				if !sawAny {
+					if len(trimmedLine) == 0 {
+						if readErr != nil {
+							errScan = readErr
+							break
+						}
+						continue
+					}
+					sawAny = true
+					if trimmedLine[0] == '{' {
+						inPlainJSON = true
+					}
 				}
-			}
-			if inPlainJSON {
-				jsonBuf.Write(line)
-				jsonBuf.WriteByte('\n')
-				if errCode := workBuddyJSONCodeError(bytes.TrimSpace(jsonBuf.Bytes())); errCode != nil {
-					emitErr(errCode)
-					return
-				}
-				continue
-			}
-			if len(trimmedLine) == 0 {
-				if !flushSSE() {
-					return
-				}
-				continue
-			}
-			sseLines = append(sseLines, line)
-			if len(sseLines) == 1 && bytes.HasPrefix(line, []byte("data:")) {
-				part := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
-				if bytes.Equal(part, []byte("[DONE]")) || gjson.ValidBytes(part) {
+				if inPlainJSON {
+					jsonBuf.Write(line)
+					jsonBuf.WriteByte('\n')
+					if errCode := workBuddyJSONCodeError(bytes.TrimSpace(jsonBuf.Bytes())); errCode != nil {
+						emitErr(errCode)
+						return
+					}
+				} else if len(trimmedLine) == 0 {
 					if !flushSSE() {
 						return
 					}
+				} else {
+					sseLines = append(sseLines, line)
+					if len(sseLines) == 1 && bytes.HasPrefix(line, []byte("data:")) {
+						part := bytes.TrimSpace(bytes.TrimPrefix(line, []byte("data:")))
+						if bytes.Equal(part, []byte("[DONE]")) || gjson.ValidBytes(part) {
+							if !flushSSE() {
+								return
+							}
+						}
+					}
 				}
+			}
+			if readErr != nil {
+				errScan = readErr
+				break
+			}
+			if !hasLine {
+				break
 			}
 		}
 		if inPlainJSON {
@@ -621,7 +639,7 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		} else if !flushSSE() {
 			return
 		}
-		if errScan := scanner.Err(); errScan != nil {
+		if errScan != nil {
 			recordAPIResponseError(ctx, e.cfg, errScan)
 			reporter.publishFailure(ctx)
 			select {
