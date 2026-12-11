@@ -2051,6 +2051,9 @@ func isCredentialScopedError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if IsAccountRestrictedError(err) {
+		return true
+	}
 	type credentialScopedProvider interface {
 		IsCredentialScoped() bool
 	}

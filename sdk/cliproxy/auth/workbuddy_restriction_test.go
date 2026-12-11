@@ -148,3 +148,152 @@ func TestWorkBuddy11128AppliesZeroAccountPenalty(t *testing.T) {
 		t.Fatalf("11128 must not penalize model state: %+v", ms)
 	}
 }
+
+type failoverWorkBuddyExecutor struct {
+	restrictedID    string
+	restrictedCalls atomic.Int32
+	healthyCalls    atomic.Int32
+}
+
+func (e *failoverWorkBuddyExecutor) Identifier() string { return "workbuddy" }
+func (e *failoverWorkBuddyExecutor) Execute(_ context.Context, a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if a != nil && a.ID == e.restrictedID {
+		e.restrictedCalls.Add(1)
+		return cliproxyexecutor.Response{}, fakeWorkBuddyRestrictedErr{
+			code:              http.StatusForbidden,
+			msg:               `{"code":11140,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`,
+			accountRestricted: true,
+		}
+	}
+	e.healthyCalls.Add(1)
+	return cliproxyexecutor.Response{Payload: []byte(`{"id":"ok-healthy"}`)}, nil
+}
+func (e *failoverWorkBuddyExecutor) ExecuteStream(_ context.Context, a *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	if a != nil && a.ID == e.restrictedID {
+		e.restrictedCalls.Add(1)
+		return nil, fakeWorkBuddyRestrictedErr{
+			code:              http.StatusForbidden,
+			msg:               `{"code":11140,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`,
+			accountRestricted: true,
+		}
+	}
+	e.healthyCalls.Add(1)
+	ch := make(chan cliproxyexecutor.StreamChunk, 1)
+	ch <- cliproxyexecutor.StreamChunk{Payload: []byte(`data: {"id":"ok-healthy"}`)}
+	close(ch)
+	return &cliproxyexecutor.StreamResult{Chunks: ch}, nil
+}
+func (e *failoverWorkBuddyExecutor) Refresh(_ context.Context, a *Auth) (*Auth, error) { return a, nil }
+func (e *failoverWorkBuddyExecutor) CountTokens(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *failoverWorkBuddyExecutor) HttpRequest(_ context.Context, _ *Auth, _ *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+type fixedOrderSelector struct {
+	order []string
+}
+
+func (s *fixedOrderSelector) Pick(_ context.Context, _ string, _ string, _ cliproxyexecutor.Options, auths []*Auth) (*Auth, error) {
+	for _, id := range s.order {
+		for _, a := range auths {
+			if a != nil && a.ID == id && !a.Disabled && !a.Unavailable {
+				return a, nil
+			}
+		}
+	}
+	return nil, &Error{Code: "auth_not_found", Message: "no available auth"}
+}
+
+func TestWorkBuddy11140DisablesRestrictedAuthAndContinuesToNextHealthyAuth(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "nonstream"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			badID := "wb-failover-bad-" + name
+			goodID := "wb-failover-good-" + name
+			exec := &failoverWorkBuddyExecutor{restrictedID: badID}
+			mgr := NewManager(nil, &fixedOrderSelector{order: []string{badID, goodID}}, nil)
+			mgr.RegisterExecutor(exec)
+
+			for _, id := range []string{badID, goodID} {
+				if _, err := mgr.Register(context.Background(), &Auth{ID: id, Provider: "workbuddy", Status: StatusActive}); err != nil {
+					t.Fatalf("Register(%s): %v", id, err)
+				}
+				registry.GetGlobalRegistry().RegisterClient(id, "workbuddy", []*registry.ModelInfo{{
+					ID: "deepseek-v4.1-flash", Type: "workbuddy", OwnedBy: "workbuddy",
+				}})
+				idCopy := id
+				t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(idCopy) })
+			}
+
+			req := cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}
+			opts := cliproxyexecutor.Options{}
+			if stream {
+				res, err := mgr.ExecuteStream(context.Background(), []string{"workbuddy"}, req, opts)
+				if err != nil {
+					t.Fatalf("ExecuteStream() error = %v, want failover success via healthy auth", err)
+				}
+				gotChunk := false
+				for chunk := range res.Chunks {
+					if chunk.Err != nil {
+						t.Fatalf("stream chunk err = %v", chunk.Err)
+					}
+					if len(chunk.Payload) > 0 {
+						gotChunk = true
+					}
+				}
+				if !gotChunk {
+					t.Fatal("expected stream payload chunk from healthy auth")
+				}
+			} else {
+				resp, err := mgr.Execute(context.Background(), []string{"workbuddy"}, req, opts)
+				if err != nil {
+					t.Fatalf("Execute() error = %v, want failover success via healthy auth", err)
+				}
+				if string(resp.Payload) != `{"id":"ok-healthy"}` {
+					t.Fatalf("Payload = %q, want ok-healthy", string(resp.Payload))
+				}
+			}
+
+			if got := exec.restrictedCalls.Load(); got != 1 {
+				t.Fatalf("restricted auth calls = %d, want 1", got)
+			}
+			if got := exec.healthyCalls.Load(); got != 1 {
+				t.Fatalf("healthy auth calls = %d, want 1", got)
+			}
+
+			badStored, ok := mgr.GetByID(badID)
+			if !ok || !badStored.Disabled || badStored.Status != StatusDisabled || badStored.StatusMessage != AccountRestrictedMessage {
+				t.Fatalf("restricted auth = %+v, want disabled with %q", badStored, AccountRestrictedMessage)
+			}
+			goodStored, ok := mgr.GetByID(goodID)
+			if !ok || goodStored.Disabled || goodStored.Status != StatusActive {
+				t.Fatalf("healthy auth = %+v, want active", goodStored)
+			}
+
+			// Second request goes straight to healthy auth with 0 additional calls to restricted auth.
+			if stream {
+				res, err := mgr.ExecuteStream(context.Background(), []string{"workbuddy"}, req, opts)
+				if err != nil {
+					t.Fatalf("second ExecuteStream() error = %v", err)
+				}
+				for range res.Chunks {
+				}
+			} else {
+				if _, err := mgr.Execute(context.Background(), []string{"workbuddy"}, req, opts); err != nil {
+					t.Fatalf("second Execute() error = %v", err)
+				}
+			}
+			if got := exec.restrictedCalls.Load(); got != 1 {
+				t.Fatalf("restricted auth calls after 2nd request = %d, want 1", got)
+			}
+			if got := exec.healthyCalls.Load(); got != 2 {
+				t.Fatalf("healthy auth calls after 2nd request = %d, want 2", got)
+			}
+		})
+	}
+}

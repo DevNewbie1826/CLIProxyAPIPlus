@@ -704,7 +704,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 					}
 					continue
 				}
-				if IsAccountRestrictedError(errExec) || isResponsesCompactRequestFaultError(execOpts, errExec) || isRequestInvalidError(errExec) {
+				if isResponsesCompactRequestFaultError(execOpts, errExec) || isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
@@ -745,7 +745,7 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 				}
 				continue
 			}
-			if IsAccountRestrictedError(authErr) || isResponsesCompactRequestFaultError(opts, authErr) || isRequestInvalidError(authErr) {
+			if isResponsesCompactRequestFaultError(opts, authErr) || isRequestInvalidError(authErr) {
 				return cliproxyexecutor.Response{}, authErr
 			}
 			if !countBudget {
@@ -952,7 +952,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 					}
 					continue
 				}
-				if IsAccountRestrictedError(errExec) || isRequestInvalidError(errExec) {
+				if isRequestInvalidError(errExec) {
 					return cliproxyexecutor.Response{}, errExec
 				}
 				authErr = errExec
@@ -993,7 +993,7 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 				}
 				continue
 			}
-			if IsAccountRestrictedError(authErr) || isRequestInvalidError(authErr) {
+			if isRequestInvalidError(authErr) {
 				return cliproxyexecutor.Response{}, authErr
 			}
 			if !countBudget {
@@ -1317,7 +1317,7 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 				}
 				continue
 			}
-			if IsAccountRestrictedError(errStream) || isRequestInvalidError(errStream) {
+			if isRequestInvalidError(errStream) {
 				return nil, errStream
 			}
 			countBudget, sameProviderRetry := m.shouldCountAttemptBudget(errStream, provider, providers, tried, routeModel)
