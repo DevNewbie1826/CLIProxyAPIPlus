@@ -143,3 +143,155 @@ func TestWorkBuddy11140PersistsDisabledAcrossFileStoreRestart(t *testing.T) {
 		t.Fatalf("exec2 calls after restart = %d, want 0", got)
 	}
 }
+
+type blockingRefreshWorkBuddyExecutor struct {
+	workBuddyRestartExecutor
+	refreshStarted chan struct{}
+	refreshRelease chan struct{}
+	refreshErr     error
+	refreshCalls   atomic.Int32
+}
+
+func (e *blockingRefreshWorkBuddyExecutor) Refresh(_ context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+	e.refreshCalls.Add(1)
+	if e.refreshStarted != nil {
+		select {
+		case <-e.refreshStarted:
+		default:
+			close(e.refreshStarted)
+		}
+	}
+	if e.refreshRelease != nil {
+		<-e.refreshRelease
+	}
+	if e.refreshErr != nil {
+		return nil, e.refreshErr
+	}
+	out := a.Clone()
+	if out.Metadata == nil {
+		out.Metadata = map[string]any{}
+	}
+	out.Metadata["access_token"] = "tok-rotated-during-race"
+	return out, nil
+}
+
+type invalidGrantRefreshErr struct{}
+
+func (invalidGrantRefreshErr) Error() string   { return "invalid_grant: token revoked" }
+func (invalidGrantRefreshErr) StatusCode() int { return http.StatusBadRequest }
+
+func TestWorkBuddy11140PreservedAcrossInFlightRefreshAndOperatorReenable(t *testing.T) {
+	for _, refreshErr := range []error{invalidGrantRefreshErr{}, nil} {
+		name := "refresh_success"
+		if refreshErr != nil {
+			name = "refresh_invalid_grant"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			store1 := NewFileTokenStore()
+			store1.SetBaseDir(dir)
+
+			exec := &blockingRefreshWorkBuddyExecutor{
+				refreshStarted: make(chan struct{}),
+				refreshRelease: make(chan struct{}),
+				refreshErr:     refreshErr,
+			}
+			mgr := coreauth.NewManager(store1, nil, nil)
+			mgr.RegisterExecutor(exec)
+
+			authID := "workbuddy-race-" + name + ".json"
+			initial := &coreauth.Auth{
+				ID:       authID,
+				FileName: authID,
+				Provider: "workbuddy",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{
+					"type":         "workbuddy",
+					"access_token": "tok-initial",
+					"uid":          "race-" + name,
+				},
+			}
+			if _, err := mgr.Register(context.Background(), initial); err != nil {
+				t.Fatalf("Register: %v", err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(authID, "workbuddy", []*registry.ModelInfo{{
+				ID: "deepseek-v4.1-flash", Type: "workbuddy", OwnedBy: "workbuddy",
+			}})
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+			// 1. Start ForceRefreshAuth in flight, then hit 11140 concurrently before refresh finishes.
+			refreshDone := make(chan struct{})
+			go func() {
+				defer close(refreshDone)
+				_, _ = mgr.ForceRefreshAuth(context.Background(), authID)
+			}()
+			<-exec.refreshStarted
+
+			if _, err := mgr.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("Execute() = nil, want 11140")
+			}
+			close(exec.refreshRelease)
+			<-refreshDone
+
+			// Simulate a late concurrent request completion after refresh finished.
+			mgr.MarkResult(context.Background(), coreauth.Result{
+				AuthID:            authID,
+				Provider:          "workbuddy",
+				Model:             "deepseek-v4.1-flash",
+				Success:           false,
+				Error:             &coreauth.Error{Code: "upstream_error", Message: "503 late", HTTPStatus: http.StatusServiceUnavailable},
+				CredentialVersion: 1,
+				RegistrationEpoch: 1,
+			})
+
+			// Restart from disk and verify restriction reason + zero calls to refresh/execute.
+			store2 := NewFileTokenStore()
+			store2.SetBaseDir(dir)
+			exec2 := &blockingRefreshWorkBuddyExecutor{}
+			mgr2 := coreauth.NewManager(store2, nil, nil)
+			mgr2.RegisterExecutor(exec2)
+			if err := mgr2.Load(context.Background()); err != nil {
+				t.Fatalf("mgr2.Load(): %v", err)
+			}
+			loaded, ok := mgr2.GetByID(authID)
+			if !ok || !loaded.Disabled || loaded.Status != coreauth.StatusDisabled || loaded.StatusMessage != coreauth.AccountRestrictedMessage || !coreauth.IsAuthAccountRestricted(loaded) {
+				t.Fatalf("after refresh race + restart = %+v, want disabled restricted", loaded)
+			}
+			if _, err := mgr2.ForceRefreshAuth(context.Background(), authID); !coreauth.IsAccountRestrictedError(err) {
+				t.Fatalf("ForceRefreshAuth after restart err = %v, want account restricted", err)
+			}
+			if got := exec2.refreshCalls.Load(); got != 0 {
+				t.Fatalf("refreshCalls after restart = %d, want 0", got)
+			}
+
+			// 2. Simulate operator re-enabling via PATCH status (clears Disabled/Status/StatusMessage while leaving stale LastError/Quota.Reason).
+			reenabled := loaded.Clone()
+			reenabled.Disabled = false
+			reenabled.Unavailable = false
+			reenabled.Status = coreauth.StatusActive
+			reenabled.StatusMessage = ""
+			reenabled.LastError = &coreauth.Error{Code: coreauth.ErrorCodeAccountRestricted, Message: coreauth.AccountRestrictedMessage}
+			reenabled.Quota.Reason = coreauth.ErrorCodeAccountRestricted
+			if _, err := mgr2.Update(context.Background(), reenabled); err != nil {
+				t.Fatalf("Update re-enabled auth: %v", err)
+			}
+			if coreauth.IsAuthAccountRestricted(reenabled) {
+				t.Fatal("re-enabled auth with Disabled=false must not be classified as currently restricted")
+			}
+
+			// A fresh 11140 on the re-enabled auth must disable it again and block subsequent calls.
+			if _, err := mgr2.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{}); err == nil {
+				t.Fatal("Execute() on re-enabled auth = nil, want 11140")
+			}
+			afterNew11140, _ := mgr2.GetByID(authID)
+			if !afterNew11140.Disabled || afterNew11140.Status != coreauth.StatusDisabled || afterNew11140.StatusMessage != coreauth.AccountRestrictedMessage {
+				t.Fatalf("after new 11140 on re-enabled auth = %+v, want disabled restricted", afterNew11140)
+			}
+			callsBefore := exec2.calls.Load()
+			_, _ = mgr2.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+			if got := exec2.calls.Load(); got != callsBefore {
+				t.Fatalf("subsequent Execute() after re-restriction called executor (%d -> %d)", callsBefore, got)
+			}
+		})
+	}
+}

@@ -767,6 +767,11 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 				m.mu.Unlock()
 				return nil, err
 			}
+			if IsAuthAccountRestricted(current) {
+				m.mu.Unlock()
+				m.queueRefreshUnschedule(id)
+				return nil, err
+			}
 			if hasUnauthorizedAuthFailure(current) && !forceRefresh {
 				m.mu.Unlock()
 				return nil, err

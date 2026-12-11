@@ -293,6 +293,12 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 		m.mu.Unlock()
 		return nil, false, effects, fmt.Errorf("update auth %s: stale registration epoch %d != %d", auth.ID, base.RegistrationEpoch, existing.RegistrationEpoch)
 	}
+	// Do not let an in-flight refresh or prepare overwrite a credential that became permanently restricted.
+	if (mode == updateModeRefresh || mode == updateModePrepare) && IsAuthAccountRestricted(existing) {
+		current := existing.Clone()
+		m.mu.Unlock()
+		return current, false, effects, nil
+	}
 	// Do not let an in-flight refresh overwrite credentials committed after its snapshot.
 	if mode == updateModeRefresh && base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing)) {
 		if auth.CodexRefreshPatch == nil || !auth.CodexRefreshPatch.CanApplyTo(existing.Metadata) {

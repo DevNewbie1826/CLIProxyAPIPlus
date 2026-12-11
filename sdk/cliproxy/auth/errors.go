@@ -55,11 +55,12 @@ func IsAccountRestrictedError(err error) bool {
 	return errors.As(err, &authErr) && authErr != nil && authErr.Code == ErrorCodeAccountRestricted
 }
 
-// IsAuthAccountRestricted reports whether auth was disabled due to an upstream
-// permanent account restriction (e.g. WorkBuddy 11140), as distinct from an
-// operator manually toggling an auth disabled.
+// IsAuthAccountRestricted reports whether auth is currently disabled due to an
+// upstream permanent account restriction (e.g. WorkBuddy 11140), as distinct
+// from an operator manually disabling an auth or re-enabling a previously
+// restricted auth.
 func IsAuthAccountRestricted(auth *Auth) bool {
-	if auth == nil {
+	if auth == nil || !auth.Disabled {
 		return false
 	}
 	if auth.LastError != nil && auth.LastError.Code == ErrorCodeAccountRestricted {
@@ -68,10 +69,10 @@ func IsAuthAccountRestricted(auth *Auth) bool {
 	if auth.Quota.Reason == ErrorCodeAccountRestricted {
 		return true
 	}
-	if auth.Disabled && strings.Contains(auth.StatusMessage, AccountRestrictedMessage) {
+	if strings.Contains(auth.StatusMessage, AccountRestrictedMessage) {
 		return true
 	}
-	if auth.Disabled && auth.Metadata != nil {
+	if auth.Metadata != nil {
 		if msg, ok := auth.Metadata["status_message"].(string); ok && strings.Contains(msg, AccountRestrictedMessage) {
 			return true
 		}

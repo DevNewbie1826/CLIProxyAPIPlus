@@ -1096,7 +1096,9 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			}
 		}
 
-		_ = m.persistLocked(ctx, auth)
+		if !wasAccountRestricted {
+			_ = m.persistLocked(ctx, auth)
+		}
 		authSnapshot = auth.Clone()
 		if trackCooldownState {
 			cooldownRecordsAfter := m.cooldownStateRecordsForAuthLocked(auth, now)
@@ -1298,7 +1300,9 @@ func (m *Manager) recordAvailabilityNeutralResult(ctx context.Context, result Re
 		}
 		auth.Generation++
 		auth.UpdatedAt = now
-		_ = m.persistLocked(ctx, auth)
+		if !IsAuthAccountRestricted(auth) {
+			_ = m.persistLocked(ctx, auth)
+		}
 		authSnapshot = auth.Clone()
 	}
 	m.mu.Unlock()
