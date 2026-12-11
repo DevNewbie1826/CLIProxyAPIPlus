@@ -2182,7 +2182,7 @@ func (h *Handler) requestWorkBuddyRegionToken(c *gin.Context, region workbuddyau
 			Attributes: map[string]string{"auth_kind": "oauth"},
 		}
 
-		if errGuard := guardOAuthSessionPendingForSave(state, provider); errGuard != nil {
+		if errGuard := claimOAuthSessionForSave(state, provider); errGuard != nil {
 			return
 		}
 		savedPath, errSave := h.saveTokenRecord(ctx, record)

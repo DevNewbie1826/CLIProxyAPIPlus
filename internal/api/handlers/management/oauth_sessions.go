@@ -38,6 +38,7 @@ type oauthSession struct {
 	Status    string
 	Source    string
 	Metadata  map[string]any
+	Saving    bool
 	Completed bool
 	CreatedAt time.Time
 	ExpiresAt time.Time
@@ -166,6 +167,7 @@ func (s *oauthSessionStore) SetError(state, message string) {
 	if !ok || session.Completed {
 		return
 	}
+	session.Saving = false
 	session.Status = message
 	session.ExpiresAt = now.Add(s.ttl)
 	s.sessions[state] = session
@@ -190,6 +192,7 @@ func (s *oauthSessionStore) CompleteWithMetadata(state string, metadata map[stri
 	if !ok || session.Completed {
 		return
 	}
+	session.Saving = false
 	session.Status = ""
 	session.Metadata = cloneOAuthSessionMetadata(metadata)
 	session.Completed = true
@@ -211,7 +214,7 @@ func (s *oauthSessionStore) CompleteProvider(provider string, source string) int
 	s.purgeExpiredLocked(now)
 	removed := 0
 	for state, session := range s.sessions {
-		if !session.Completed && strings.EqualFold(session.Provider, provider) && (source == "" || session.Source == source) {
+		if !session.Completed && !session.Saving && strings.EqualFold(session.Provider, provider) && (source == "" || session.Source == source) {
 			session.Status = ""
 			session.Metadata = nil
 			session.Completed = true
@@ -266,6 +269,37 @@ func (s *oauthSessionStore) IsPending(state, provider string) bool {
 	return strings.EqualFold(session.Provider, provider)
 }
 
+// ClaimForSave atomically transitions a pending session into the saving state so
+// concurrent Cancel calls cannot report cancelled: true while credentials are being saved.
+func (s *oauthSessionStore) ClaimForSave(state, provider string) error {
+	state = strings.TrimSpace(state)
+	provider = strings.ToLower(strings.TrimSpace(provider))
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	session, ok := s.sessions[state]
+	if !ok || session.Completed || session.Saving {
+		return errOAuthSessionNotPending
+	}
+	if session.Status != "" {
+		if !strings.EqualFold(session.Provider, "kiro") {
+			return errOAuthSessionNotPending
+		}
+		if !strings.HasPrefix(session.Status, "device_code|") && !strings.HasPrefix(session.Status, "auth_url|") {
+			return errOAuthSessionNotPending
+		}
+	}
+	if provider != "" && !strings.EqualFold(session.Provider, provider) {
+		return errOAuthSessionNotPending
+	}
+	session.Saving = true
+	s.sessions[state] = session
+	return nil
+}
+
 // Cancel removes a pending OAuth session so background waiters exit without saving credentials.
 // Returns true when a pending session was cancelled.
 func (s *oauthSessionStore) Cancel(state string) bool {
@@ -280,7 +314,7 @@ func (s *oauthSessionStore) Cancel(state string) bool {
 
 	s.purgeExpiredLocked(now)
 	session, ok := s.sessions[state]
-	if !ok || session.Completed || session.Status != "" {
+	if !ok || session.Completed || session.Saving || session.Status != "" {
 		return false
 	}
 	delete(s.sessions, state)
@@ -357,6 +391,12 @@ func guardOAuthSessionPendingForSave(state, provider string) error {
 		return nil
 	}
 	return errOAuthSessionNotPending
+}
+
+// claimOAuthSessionForSave atomically marks a pending session as saving so a concurrent
+// CancelOAuthSession call cannot report cancelled: true while credentials are being saved.
+func claimOAuthSessionForSave(state, provider string) error {
+	return oauthSessions.ClaimForSave(state, provider)
 }
 
 // CancelOAuthSession cancels a pending OAuth session by state.

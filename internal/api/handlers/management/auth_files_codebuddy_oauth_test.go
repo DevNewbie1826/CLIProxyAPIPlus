@@ -182,3 +182,28 @@ func TestStartOAuthV8DispatchesCodeBuddyCN(t *testing.T) {
 		_ = CancelOAuthSession(state)
 	}
 }
+
+func TestCodeBuddyOAuthSaveAndCancelShareCommitBoundary(t *testing.T) {
+	replaceOAuthSessionStoreForTest(t, newOAuthSessionStore(time.Minute))
+
+	RegisterOAuthSession("codebuddy-commit-1", "codebuddy")
+	if err := claimOAuthSessionForSave("codebuddy-commit-1", "codebuddy"); err != nil {
+		t.Fatalf("claimOAuthSessionForSave() = %v, want nil", err)
+	}
+	if CancelOAuthSession("codebuddy-commit-1") {
+		t.Fatal("CancelOAuthSession() = true after claimOAuthSessionForSave, want false")
+	}
+	CompleteOAuthSessionWithMetadata("codebuddy-commit-1", map[string]any{"file_name": "codebuddy-u1.json"})
+	_, _, _, metadata, completed, ok := GetOAuthSessionDetails("codebuddy-commit-1")
+	if !ok || !completed || metadata["file_name"] != "codebuddy-u1.json" {
+		t.Fatalf("completed session details = (ok=%t completed=%t metadata=%v), want completed with file_name", ok, completed, metadata)
+	}
+
+	RegisterOAuthSession("codebuddy-cancel-1", "codebuddy")
+	if !CancelOAuthSession("codebuddy-cancel-1") {
+		t.Fatal("CancelOAuthSession() = false for pending session, want true")
+	}
+	if err := claimOAuthSessionForSave("codebuddy-cancel-1", "codebuddy"); err == nil {
+		t.Fatal("claimOAuthSessionForSave() = nil after cancel, want error")
+	}
+}
