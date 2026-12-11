@@ -798,6 +798,7 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 			auth.Failed++
 		}
 		wasTerminalUnauthorized := hasUnauthorizedAuthFailure(auth)
+		wasAccountRestricted := IsAuthAccountRestricted(auth)
 
 		// retainModelCooldown pins a still-live model cooldown against a success
 		// from an execution dispatched before that cooldown was recorded. Such a
@@ -815,7 +816,11 @@ func (m *Manager) MarkResult(ctx context.Context, result Result) {
 		retainAuthCooldown := modelKey == "" && !wasTerminalUnauthorized && result.ExecutionSeq > 0 &&
 			isAuthActiveCooldown(auth, now) && auth.cooldownRecordedSeq > 0 && result.ExecutionSeq <= auth.cooldownRecordedSeq
 
-		if result.Success {
+		if wasAccountRestricted {
+			// Permanent account restriction is terminal for this AccountEpoch; late concurrent
+			// successes or transient errors from earlier in-flight requests must never clear
+			// or overwrite Disabled, Status, or StatusMessage.
+		} else if result.Success {
 			if wasTerminalUnauthorized {
 				if modelKey != "" {
 					state := ensureModelState(auth, modelKey)
@@ -2628,7 +2633,7 @@ func isRequestInvalidError(err error) bool {
 }
 
 func applyAuthFailureState(auth *Auth, resultErr *Error, retryAfter *time.Duration, now time.Time, disableCooling bool) {
-	if auth == nil {
+	if auth == nil || IsAuthAccountRestricted(auth) {
 		return
 	}
 	if resultErr != nil && resultErr.Code == ErrorCodeAccountRestricted {

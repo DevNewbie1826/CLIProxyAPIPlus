@@ -89,6 +89,30 @@ func TestWorkBuddy11140PersistsDisabledAcrossFileStoreRestart(t *testing.T) {
 		t.Fatalf("exec1 calls = %d, want 1", got)
 	}
 
+	// Late concurrent transient 503 and late 200 success on the same AccountEpoch must never overwrite
+	// Disabled, Status, or StatusMessage in memory or on disk.
+	mgr1.MarkResult(context.Background(), coreauth.Result{
+		AuthID:            initial.ID,
+		Provider:          "workbuddy",
+		Model:             "deepseek-v4.1-flash",
+		Success:           false,
+		Error:             &coreauth.Error{Code: "upstream_error", Message: "503 temporary overload", HTTPStatus: http.StatusServiceUnavailable},
+		CredentialVersion: 1,
+		RegistrationEpoch: 1,
+	})
+	mgr1.MarkResult(context.Background(), coreauth.Result{
+		AuthID:            initial.ID,
+		Provider:          "workbuddy",
+		Model:             "deepseek-v4.1-flash",
+		Success:           true,
+		CredentialVersion: 1,
+		RegistrationEpoch: 1,
+	})
+	inMem, ok := mgr1.GetByID(initial.ID)
+	if !ok || !inMem.Disabled || inMem.Status != coreauth.StatusDisabled || inMem.StatusMessage != coreauth.AccountRestrictedMessage || !coreauth.IsAuthAccountRestricted(inMem) {
+		t.Fatalf("in-memory auth mutated by late concurrent results: %+v", inMem)
+	}
+
 	// Simulate vault process restart: brand-new FileTokenStore and brand-new Manager reading from the same dir.
 	store2 := NewFileTokenStore()
 	store2.SetBaseDir(dir)
