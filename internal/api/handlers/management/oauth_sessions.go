@@ -600,7 +600,11 @@ func WriteOAuthCallbackFileForPendingSession(authDir, provider, state, code, err
 
 // watchOAuthSessionCancel cancels pollCtx once the OAuth session is no longer pending.
 func watchOAuthSessionCancel(pollCtx context.Context, cancel context.CancelFunc, state, provider string) {
-	if cancel == nil {
+	watchOAuthSessionCancelOnStore(pollCtx, cancel, oauthSessions, state, provider)
+}
+
+func watchOAuthSessionCancelOnStore(pollCtx context.Context, cancel context.CancelFunc, store *oauthSessionStore, state, provider string) {
+	if cancel == nil || store == nil {
 		return
 	}
 	ticker := time.NewTicker(2 * time.Second)
@@ -610,7 +614,7 @@ func watchOAuthSessionCancel(pollCtx context.Context, cancel context.CancelFunc,
 		case <-pollCtx.Done():
 			return
 		case <-ticker.C:
-			if !IsOAuthSessionPending(state, provider) {
+			if !store.IsPending(state, provider) {
 				cancel()
 				return
 			}

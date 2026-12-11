@@ -2106,24 +2106,32 @@ func (h *Handler) requestWorkBuddyRegionToken(c *gin.Context, region workbuddyau
 
 	authURL := strings.TrimSpace(authState.AuthURL)
 
-	RegisterOAuthSession(state, provider)
+	sessionStore := oauthSessions
+	sessionStore.Register(state, provider)
 
 	go func() {
 		pollCtx, cancelPoll := context.WithCancel(ctx)
-		defer cancelPoll()
-		go watchOAuthSessionCancel(pollCtx, cancelPoll, state, provider)
+		watchDone := make(chan struct{})
+		go func() {
+			defer close(watchDone)
+			watchOAuthSessionCancelOnStore(pollCtx, cancelPoll, sessionStore, state, provider)
+		}()
+		defer func() {
+			cancelPoll()
+			<-watchDone
+		}()
 
 		log.Infof("Waiting for %s authentication...", provider)
 		storage, errPoll := authSvc.PollForToken(pollCtx, authState.State)
 		if errPoll != nil {
-			if !IsOAuthSessionPending(state, provider) {
+			if !sessionStore.IsPending(state, provider) {
 				return
 			}
 			log.Errorf("%s authentication failed: %v", provider, errPoll)
-			SetOAuthSessionError(state, oauthSessionErrorWithCause("Authentication failed", errPoll))
+			sessionStore.SetError(state, oauthSessionErrorWithCause("Authentication failed", errPoll))
 			return
 		}
-		if !IsOAuthSessionPending(state, provider) {
+		if !sessionStore.IsPending(state, provider) {
 			return
 		}
 
@@ -2182,17 +2190,17 @@ func (h *Handler) requestWorkBuddyRegionToken(c *gin.Context, region workbuddyau
 			Attributes: map[string]string{"auth_kind": "oauth"},
 		}
 
-		if errGuard := claimOAuthSessionForSave(state, provider); errGuard != nil {
+		if errGuard := sessionStore.ClaimForSave(state, provider); errGuard != nil {
 			return
 		}
 		savedPath, errSave := h.saveTokenRecord(ctx, record)
 		if errSave != nil {
 			log.Errorf("Failed to save %s token to file: %v", provider, errSave)
-			SetOAuthSessionError(state, "Failed to save token to file")
+			sessionStore.SetError(state, "Failed to save token to file")
 			return
 		}
 
-		CompleteOAuthSessionWithMetadata(state, map[string]any{"file_name": fileName})
+		sessionStore.CompleteWithMetadata(state, map[string]any{"file_name": fileName})
 		log.Infof("%s authentication successful! Token saved to %s", provider, savedPath)
 	}()
 

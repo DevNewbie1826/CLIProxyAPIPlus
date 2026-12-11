@@ -25,24 +25,26 @@ var workBuddyModelPaths = []string{
 
 // FetchWorkBuddyModels discovers the global WorkBuddy catalog and falls back to the static snapshot.
 func FetchWorkBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
-	return FetchWorkBuddyModelsWithAbort(ctx, auth, cfg, nil)
+	return FetchWorkBuddyModelsWithAbort(ctx, auth, cfg, nil, nil)
 }
 
 // FetchWorkBuddyModelsWithAbort discovers the global WorkBuddy catalog, stopping before any
-// attempt if shouldAbort reports that the account has been disabled or restricted.
-func FetchWorkBuddyModelsWithAbort(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, shouldAbort func() bool) []*registry.ModelInfo {
-	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.GlobalRegion, registry.GetWorkBuddyModels(), shouldAbort)
+// attempt if shouldAbort reports that the account has been removed, disabled, or restricted,
+// and invoking onRestricted immediately if a catalog response carries numeric 11140.
+func FetchWorkBuddyModelsWithAbort(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, shouldAbort func() bool, onRestricted func(error)) []*registry.ModelInfo {
+	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.GlobalRegion, registry.GetWorkBuddyModels(), shouldAbort, onRestricted)
 }
 
 // FetchCodeBuddyModels discovers the China CodeBuddy CN catalog and falls back to the static snapshot.
 func FetchCodeBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
-	return FetchCodeBuddyModelsWithAbort(ctx, auth, cfg, nil)
+	return FetchCodeBuddyModelsWithAbort(ctx, auth, cfg, nil, nil)
 }
 
 // FetchCodeBuddyModelsWithAbort discovers the China CodeBuddy CN catalog, stopping before any
-// attempt if shouldAbort reports that the account has been disabled or restricted.
-func FetchCodeBuddyModelsWithAbort(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, shouldAbort func() bool) []*registry.ModelInfo {
-	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.CNRegion, registry.GetCodeBuddyModels(), shouldAbort)
+// attempt if shouldAbort reports that the account has been removed, disabled, or restricted,
+// and invoking onRestricted immediately if a catalog response carries numeric 11140.
+func FetchCodeBuddyModelsWithAbort(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, shouldAbort func() bool, onRestricted func(error)) []*registry.ModelInfo {
+	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.CNRegion, registry.GetCodeBuddyModels(), shouldAbort, onRestricted)
 }
 
 func fetchWorkBuddyModelsForRegion(
@@ -52,6 +54,7 @@ func fetchWorkBuddyModelsForRegion(
 	region workbuddy.RegionConfig,
 	fallback []*registry.ModelInfo,
 	shouldAbort func() bool,
+	onRestricted func(error),
 ) []*registry.ModelInfo {
 	if auth == nil || auth.Disabled || cliproxyauth.IsAuthAccountRestricted(auth) {
 		return fallback
@@ -91,8 +94,20 @@ func fetchWorkBuddyModelsForRegion(
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
+			if errUp := workBuddyUpstreamError(resp.StatusCode, resp.Header.Get("Content-Type"), body); cliproxyauth.IsAccountRestrictedError(errUp) {
+				if onRestricted != nil {
+					onRestricted(errUp)
+				}
+				return fallback
+			}
 			lastErr = fmt.Errorf("status %d", resp.StatusCode)
 			continue
+		}
+		if errCode := workBuddyJSONCodeError(body); cliproxyauth.IsAccountRestrictedError(errCode) {
+			if onRestricted != nil {
+				onRestricted(errCode)
+			}
+			return fallback
 		}
 		models := parseWorkBuddyModelsForProvider(body, region.Provider)
 		if len(models) > 0 {

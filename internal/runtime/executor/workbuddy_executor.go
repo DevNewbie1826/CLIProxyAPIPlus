@@ -230,6 +230,7 @@ type workBuddyStatusError struct {
 func (e workBuddyStatusError) Error() string             { return e.msg }
 func (e workBuddyStatusError) StatusCode() int           { return e.code }
 func (e workBuddyStatusError) Body() []byte              { return []byte(e.msg) }
+func (e workBuddyStatusError) ResponseBody() []byte      { return []byte(e.msg) }
 func (e workBuddyStatusError) IsAccountRestricted() bool { return e.accountRestricted }
 func (e workBuddyStatusError) IsRequestScoped() bool     { return e.requestScoped }
 
@@ -410,6 +411,10 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 	}
 	normalized, _ := helps.NormalizeWorkBuddyPayloadWithoutScrub(translated, supportedEfforts, defaultEffort)
 	normalized = ensureWorkBuddySystemMessage(normalized)
+	normalized, err := thinking.ApplyThinking(normalized, req.Model, from.String(), to.String(), provider)
+	if err != nil {
+		return nil, err
+	}
 	scrubbed, _ := helps.ScrubWorkBuddyBlockedTokens(normalized)
 	requestedModel := payloadRequestedModel(opts, req.Model)
 	return helps.ApplyPayloadConfigWithRootAndMirror(e.cfg, baseModel, to.String(), "", normalized, scrubbed, originalTranslated, requestedModel, ""), nil
@@ -452,10 +457,6 @@ func (e *WorkBuddyExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth
 	}
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
-	translated, err = thinking.ApplyThinking(translated, req.Model, from.String(), to.String(), e.Identifier())
-	if err != nil {
-		return resp, err
-	}
 
 	httpResp, err := e.chatRequest(ctx, auth, translated, accessToken, userID, enterpriseID, domain)
 	if err != nil {
@@ -516,10 +517,6 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 	}
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("openai")
-	translated, err = thinking.ApplyThinking(translated, req.Model, from.String(), to.String(), e.Identifier())
-	if err != nil {
-		return nil, err
-	}
 
 	httpResp, err := e.chatRequest(ctx, auth, translated, accessToken, userID, enterpriseID, domain)
 	if err != nil {
@@ -544,7 +541,7 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		}()
 
 		emitErr := func(errCode error) {
-			reporter.publishFailure(ctx)
+			reporter.publishFailure(ctx, errCode)
 			cliproxyauth.NotifyAccountRestricted(ctx, errCode)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errCode}:
@@ -679,7 +676,7 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		}
 		if errScan != nil {
 			recordAPIResponseError(ctx, e.cfg, errScan)
-			reporter.publishFailure(ctx)
+			reporter.publishFailure(ctx, errScan)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errScan}:
 			case <-ctx.Done():
@@ -763,7 +760,7 @@ func (e *WorkBuddyExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth
 		updated.Metadata["refresh_token"] = storage.RefreshToken
 	}
 	updated.Metadata["expires_at"] = storage.ExpiresAt
-	if storage.ExpiresIn > 0 {
+	if region.Realm == "cn" && storage.ExpiresIn > 0 {
 		updated.Metadata["expires_in"] = storage.ExpiresIn
 	}
 	updated.Metadata["domain"] = storage.Domain

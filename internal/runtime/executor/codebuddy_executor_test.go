@@ -12,6 +12,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/workbuddy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -333,12 +334,103 @@ func TestFetchCodeBuddyModelsAbortsBeforeSecondPathWhenRestricted(t *testing.T) 
 			restricted = true
 		}
 		return restricted
-	})
+	}, nil)
 	if calls != 1 {
 		t.Fatalf("catalog calls = %d, want 1 (must abort before 2nd path once restricted)", calls)
 	}
 	if len(models) == 0 || models[0].Type != "codebuddy" {
 		t.Fatalf("fallback models = %#v, want static codebuddy catalog", models)
+	}
+}
+
+func TestFetchCodeBuddyModels11140StopsAndNotifies(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"code":11140,"message":"restricted"}`))
+	}))
+	prev := codeBuddyBaseURL
+	codeBuddyBaseURL = server.URL
+	t.Cleanup(func() {
+		codeBuddyBaseURL = prev
+		server.Close()
+	})
+
+	var restrictedErr error
+	models := FetchCodeBuddyModelsWithAbort(context.Background(), codeBuddyCNTestAuth(), &config.Config{}, nil, func(err error) {
+		restrictedErr = err
+	})
+	if calls != 1 {
+		t.Fatalf("catalog calls = %d, want 1 (11140 must stop before 2nd path)", calls)
+	}
+	if !cliproxyauth.IsAccountRestrictedError(restrictedErr) {
+		t.Fatalf("restrictedErr = %v, want IsAccountRestrictedError=true", restrictedErr)
+	}
+	if len(models) == 0 || models[0].Type != "codebuddy" {
+		t.Fatalf("fallback models = %#v, want static codebuddy catalog", models)
+	}
+}
+
+func TestWorkBuddyStatusErrorExposesResponseBodyAndStatus(t *testing.T) {
+	err := workBuddyJSONCodeError([]byte(`{"code":11140,"message":"restricted"}`))
+	if !cliproxyauth.IsAccountRestrictedError(err) {
+		t.Fatalf("workBuddyJSONCodeError(11140) = %v, want restricted error", err)
+	}
+	type failDetail interface {
+		StatusCode() int
+		ResponseBody() []byte
+	}
+	fd, ok := err.(failDetail)
+	if !ok {
+		t.Fatalf("error %T does not implement StatusCode()/ResponseBody() for usage failure reporting", err)
+	}
+	if fd.StatusCode() != http.StatusForbidden || !strings.Contains(string(fd.ResponseBody()), `"code":11140`) {
+		t.Fatalf("fail detail = (%d, %q), want (403, contains code:11140)", fd.StatusCode(), string(fd.ResponseBody()))
+	}
+}
+
+func TestWorkBuddyGlobalRefreshOmitsExpiresInWhileCNKeepsIt(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"data":{"accessToken":"new-at","refreshToken":"new-rt","expiresIn":3600,"domain":"www.codebuddy.cn"}}`))
+	}))
+	t.Cleanup(server.Close)
+
+	prevGlobal := workbuddy.GlobalRegion
+	prevCN := workbuddy.CNRegion
+	workbuddy.GlobalRegion.BaseURL = server.URL
+	workbuddy.CNRegion.BaseURL = server.URL
+	t.Cleanup(func() {
+		workbuddy.GlobalRegion = prevGlobal
+		workbuddy.CNRegion = prevCN
+	})
+
+	globalAuth := &cliproxyauth.Auth{
+		ID:       "wb-global-1",
+		Provider: "workbuddy",
+		Metadata: map[string]any{"access_token": "old-at", "refresh_token": "old-rt", "uid": "u-g"},
+	}
+	updatedGlobal, err := NewWorkBuddyExecutor(&config.Config{}).Refresh(context.Background(), globalAuth)
+	if err != nil {
+		t.Fatalf("global Refresh() error = %v", err)
+	}
+	if _, exists := updatedGlobal.Metadata["expires_in"]; exists {
+		t.Fatalf("global Refresh() wrote expires_in=%v, want omitted", updatedGlobal.Metadata["expires_in"])
+	}
+
+	cnAuth := &cliproxyauth.Auth{
+		ID:       "cb-cn-1",
+		Provider: "codebuddy",
+		Metadata: map[string]any{"access_token": "old-at", "refresh_token": "old-rt", "uid": "u-cn"},
+	}
+	updatedCN, err := NewCodeBuddyExecutor(&config.Config{}).Refresh(context.Background(), cnAuth)
+	if err != nil {
+		t.Fatalf("CN Refresh() error = %v", err)
+	}
+	if updatedCN.Metadata["expires_in"] != int64(3600) {
+		t.Fatalf("CN Refresh() expires_in = %T(%v), want int64(3600)", updatedCN.Metadata["expires_in"], updatedCN.Metadata["expires_in"])
 	}
 }
 
@@ -379,5 +471,31 @@ func TestCodeBuddyTranslatePayloadFillsStreamOptionsUsageAndRespectsFilter(t *te
 	}
 	if _, exists := filteredObj["stream_options"]; exists {
 		t.Fatalf("stream_options was restored after payload.filter removal: %s", filteredOut)
+	}
+
+	// Verify reasoning_effort filter stays removed even when a thinking suffix is requested.
+	registry.GetGlobalRegistry().RegisterClient("cbcn-filter-test", "codebuddy", registry.GetCodeBuddyModels())
+	t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient("cbcn-filter-test") })
+	cfgReasoningFilter := &config.Config{
+		Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "hy4-preview", Protocol: "openai"}},
+				Params: []string{"reasoning_effort"},
+			}},
+		},
+	}
+	reasoningPayload := []byte(`{"model":"hy4-preview(high)","messages":[{"role":"user","content":"hi"}]}`)
+	filteredReasoningOut, err := NewCodeBuddyExecutor(cfgReasoningFilter).translatePayload(context.Background(), cliproxyexecutor.Request{
+		Model: "hy4-preview(high)", Payload: reasoningPayload,
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai"), OriginalRequest: reasoningPayload}, "hy4-preview")
+	if err != nil {
+		t.Fatalf("translatePayload(reasoning filter) error = %v", err)
+	}
+	var reasoningObj map[string]any
+	if err := json.Unmarshal(filteredReasoningOut, &reasoningObj); err != nil {
+		t.Fatalf("unmarshal reasoning filtered: %v", err)
+	}
+	if _, exists := reasoningObj["reasoning_effort"]; exists {
+		t.Fatalf("reasoning_effort was restored after payload.filter removal: %s", filteredReasoningOut)
 	}
 }
