@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
@@ -296,4 +297,80 @@ func TestWorkBuddy11140DisablesRestrictedAuthAndContinuesToNextHealthyAuth(t *te
 			}
 		})
 	}
+}
+
+func TestWorkBuddy11140AllowsRetryRoundAndRouteFallbackToHealthyAuth(t *testing.T) {
+	t.Run("retry_round_when_healthy_auth_cools_down", func(t *testing.T) {
+		badID := "wb-round-bad"
+		goodID := "wb-round-good"
+		exec := &failoverWorkBuddyExecutor{restrictedID: badID}
+		mgr := NewManager(nil, &fixedOrderSelector{order: []string{badID, goodID}}, nil)
+		mgr.SetRetryConfig(2, 5*time.Second, 1)
+		mgr.RegisterExecutor(exec)
+
+		for _, id := range []string{badID, goodID} {
+			if _, err := mgr.Register(context.Background(), &Auth{ID: id, Provider: "workbuddy", Status: StatusActive}); err != nil {
+				t.Fatalf("Register(%s): %v", id, err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(id, "workbuddy", []*registry.ModelInfo{{
+				ID: "deepseek-v4.1-flash", Type: "workbuddy", OwnedBy: "workbuddy",
+			}})
+			idCopy := id
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(idCopy) })
+		}
+
+		resp, err := mgr.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatalf("Execute() error = %v, want success via healthy auth in next retry round", err)
+		}
+		if string(resp.Payload) != `{"id":"ok-healthy"}` {
+			t.Fatalf("Payload = %q, want ok-healthy", string(resp.Payload))
+		}
+		if got := exec.restrictedCalls.Load(); got != 1 {
+			t.Fatalf("restricted calls = %d, want 1", got)
+		}
+		if got := exec.healthyCalls.Load(); got != 1 {
+			t.Fatalf("healthy calls = %d, want 1", got)
+		}
+	})
+
+	t.Run("route_model_fallback_to_healthy_auth", func(t *testing.T) {
+		badID := "wb-fb-bad"
+		goodID := "wb-fb-good"
+		exec := &failoverWorkBuddyExecutor{restrictedID: badID}
+		mgr := NewManager(nil, &fixedOrderSelector{order: []string{badID, goodID}}, nil)
+		mgr.SetFallbackModels(map[string]string{"deepseek-v4.1-flash": "glm-5.4"})
+		mgr.RegisterExecutor(exec)
+
+		if _, err := mgr.Register(context.Background(), &Auth{ID: badID, Provider: "workbuddy", Status: StatusActive}); err != nil {
+			t.Fatalf("Register(%s): %v", badID, err)
+		}
+		if _, err := mgr.Register(context.Background(), &Auth{ID: goodID, Provider: "workbuddy", Status: StatusActive}); err != nil {
+			t.Fatalf("Register(%s): %v", goodID, err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(badID, "workbuddy", []*registry.ModelInfo{{
+			ID: "deepseek-v4.1-flash", Type: "workbuddy", OwnedBy: "workbuddy",
+		}})
+		registry.GetGlobalRegistry().RegisterClient(goodID, "workbuddy", []*registry.ModelInfo{{
+			ID: "glm-5.4", Type: "workbuddy", OwnedBy: "workbuddy",
+		}})
+		t.Cleanup(func() {
+			registry.GetGlobalRegistry().UnregisterClient(badID)
+			registry.GetGlobalRegistry().UnregisterClient(goodID)
+		})
+
+		resp, err := mgr.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if err != nil {
+			t.Fatalf("Execute() error = %v, want fallback success via glm-5.4 healthy auth", err)
+		}
+		if string(resp.Payload) != `{"id":"ok-healthy"}` {
+			t.Fatalf("Payload = %q, want ok-healthy", string(resp.Payload))
+		}
+		if got := exec.restrictedCalls.Load(); got != 1 {
+			t.Fatalf("restricted calls = %d, want 1", got)
+		}
+		if got := exec.healthyCalls.Load(); got != 1 {
+			t.Fatalf("healthy calls = %d, want 1", got)
+		}
+	})
 }
