@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strings"
 	"sync"
 	"time"
@@ -295,9 +296,12 @@ func (m *Manager) updateInternalLocked(ctx context.Context, base, auth *Auth, mo
 	}
 	// Do not let an in-flight refresh or prepare overwrite a credential that became permanently restricted.
 	if (mode == updateModeRefresh || mode == updateModePrepare) && IsAuthAccountRestricted(existing) {
-		current := existing.Clone()
 		m.mu.Unlock()
-		return current, false, effects, nil
+		return nil, false, effects, &Error{
+			Code:       ErrorCodeAccountRestricted,
+			Message:    AccountRestrictedMessage,
+			HTTPStatus: http.StatusForbidden,
+		}
 	}
 	// Do not let an in-flight refresh overwrite credentials committed after its snapshot.
 	if mode == updateModeRefresh && base != nil && (existing.CredentialVersion != base.CredentialVersion || CredentialsChanged(base, existing)) {

@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync/atomic"
 	"testing"
@@ -294,4 +295,186 @@ func TestWorkBuddy11140PreservedAcrossInFlightRefreshAndOperatorReenable(t *test
 			}
 		})
 	}
+}
+
+type failOnceSaveStore struct {
+	coreauth.Store
+	failNext atomic.Bool
+}
+
+func (s *failOnceSaveStore) Save(ctx context.Context, auth *coreauth.Auth) (string, error) {
+	if s.failNext.CompareAndSwap(true, false) {
+		return "", errors.New("transient EIO")
+	}
+	return s.Store.Save(ctx, auth)
+}
+
+type unauthorizedThenRestrictedExecutor struct {
+	badID          string
+	badCalls       atomic.Int32
+	goodCalls      atomic.Int32
+	refreshStarted chan struct{}
+	refreshRelease chan struct{}
+}
+
+func (e *unauthorizedThenRestrictedExecutor) Identifier() string { return "workbuddy" }
+func (e *unauthorizedThenRestrictedExecutor) Execute(_ context.Context, a *coreauth.Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	if a != nil && a.ID == e.badID {
+		n := e.badCalls.Add(1)
+		if n == 1 {
+			return cliproxyexecutor.Response{}, &coreauth.Error{Code: "unauthorized", Message: "expired token", HTTPStatus: http.StatusUnauthorized}
+		}
+		return cliproxyexecutor.Response{}, workBuddyRestartRestrictedErr{}
+	}
+	e.goodCalls.Add(1)
+	return cliproxyexecutor.Response{Payload: []byte(`{"id":"ok-good"}`)}, nil
+}
+func (e *unauthorizedThenRestrictedExecutor) ExecuteStream(_ context.Context, _ *coreauth.Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (*cliproxyexecutor.StreamResult, error) {
+	return nil, workBuddyRestartRestrictedErr{}
+}
+func (e *unauthorizedThenRestrictedExecutor) Refresh(_ context.Context, a *coreauth.Auth) (*coreauth.Auth, error) {
+	select {
+	case <-e.refreshStarted:
+	default:
+		close(e.refreshStarted)
+	}
+	<-e.refreshRelease
+	out := a.Clone()
+	if out.Metadata == nil {
+		out.Metadata = map[string]any{}
+	}
+	out.Metadata["access_token"] = "tok-refreshed-after-401"
+	return out, nil
+}
+func (e *unauthorizedThenRestrictedExecutor) CountTokens(_ context.Context, _ *coreauth.Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
+	return cliproxyexecutor.Response{}, nil
+}
+func (e *unauthorizedThenRestrictedExecutor) HttpRequest(_ context.Context, _ *coreauth.Auth, _ *http.Request) (*http.Response, error) {
+	return nil, nil
+}
+
+type orderedTestSelector struct{ order []string }
+
+func (s *orderedTestSelector) Pick(_ context.Context, _ string, _ string, _ cliproxyexecutor.Options, auths []*coreauth.Auth) (*coreauth.Auth, error) {
+	for _, id := range s.order {
+		for _, a := range auths {
+			if a != nil && a.ID == id && !a.Disabled && !a.Unavailable {
+				return a, nil
+			}
+		}
+	}
+	return nil, &coreauth.Error{Code: "auth_not_found", Message: "no available auth"}
+}
+
+func TestWorkBuddy11140During401RefreshSkipsRetryAndTransientSaveFailureHeals(t *testing.T) {
+	// B5: Request A gets 401 and starts refresh; concurrent Request B hits 11140 while refresh is in flight;
+	// Request A must NOT retry the restricted auth after refresh completes, and must fail over directly to healthy auth.
+	t.Run("no_retry_after_11140_during_401_refresh", func(t *testing.T) {
+		badID := "workbuddy-b5-bad.json"
+		goodID := "workbuddy-b5-good.json"
+		exec := &unauthorizedThenRestrictedExecutor{
+			badID:          badID,
+			refreshStarted: make(chan struct{}),
+			refreshRelease: make(chan struct{}),
+		}
+		mgr := coreauth.NewManager(nil, &orderedTestSelector{order: []string{badID, goodID}}, nil)
+		mgr.RegisterExecutor(exec)
+		for _, id := range []string{badID, goodID} {
+			if _, err := mgr.Register(context.Background(), &coreauth.Auth{
+				ID:       id,
+				FileName: id,
+				Provider: "workbuddy",
+				Status:   coreauth.StatusActive,
+				Metadata: map[string]any{"type": "workbuddy", "access_token": "tok-1", "refresh_token": "rt-1", "uid": id},
+			}); err != nil {
+				t.Fatalf("Register(%s): %v", id, err)
+			}
+			registry.GetGlobalRegistry().RegisterClient(id, "workbuddy", []*registry.ModelInfo{{
+				ID: "deepseek-v4.1-flash", Type: "workbuddy", OwnedBy: "workbuddy",
+			}})
+			idCopy := id
+			t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(idCopy) })
+		}
+
+		reqADone := make(chan error, 1)
+		go func() {
+			_, err := mgr.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+			reqADone <- err
+		}()
+		<-exec.refreshStarted
+
+		// Concurrent Request B hits 11140 on badID and restricts it before Request A's refresh completes.
+		if _, err := mgr.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{}); err != nil {
+			t.Fatalf("Request B should fail over to healthy auth, got err = %v", err)
+		}
+		close(exec.refreshRelease)
+		if err := <-reqADone; err != nil {
+			t.Fatalf("Request A should fail over to healthy auth without retrying restricted badID, got err = %v", err)
+		}
+		// badID should have been called exactly twice total: once for Request A's initial 401, once for Request B's 11140 — ZERO retries after restriction!
+		if got := exec.badCalls.Load(); got != 2 {
+			t.Fatalf("badID calls = %d, want 2 (1 initial 401 + 1 concurrent 11140, 0 post-restriction retries)", got)
+		}
+		if got := exec.goodCalls.Load(); got != 2 {
+			t.Fatalf("goodID calls = %d, want 2", got)
+		}
+	})
+
+	// B6: First 11140 save hits transient EIO; store recovers; subsequent late result persists restricted state so restart loads Disabled=true.
+	t.Run("transient_save_error_heals_on_next_result", func(t *testing.T) {
+		dir := t.TempDir()
+		baseStore := NewFileTokenStore()
+		baseStore.SetBaseDir(dir)
+		flakyStore := &failOnceSaveStore{Store: baseStore}
+
+		exec1 := &workBuddyRestartExecutor{}
+		mgr1 := coreauth.NewManager(flakyStore, nil, nil)
+		mgr1.RegisterExecutor(exec1)
+		authID := "workbuddy-b6-heal.json"
+		if _, err := mgr1.Register(context.Background(), &coreauth.Auth{
+			ID:       authID,
+			FileName: authID,
+			Provider: "workbuddy",
+			Status:   coreauth.StatusActive,
+			Metadata: map[string]any{"type": "workbuddy", "access_token": "tok-b6", "uid": "b6"},
+		}); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(authID, "workbuddy", []*registry.ModelInfo{{
+			ID: "deepseek-v4.1-flash", Type: "workbuddy", OwnedBy: "workbuddy",
+		}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authID) })
+
+		flakyStore.failNext.Store(true)
+		if _, err := mgr1.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{}); err == nil {
+			t.Fatal("Execute() = nil, want 11140")
+		}
+		// Store has now recovered; a late concurrent request finishes and triggers persistLocked with preserved restricted state.
+		mgr1.MarkResult(context.Background(), coreauth.Result{
+			AuthID:            authID,
+			Provider:          "workbuddy",
+			Model:             "deepseek-v4.1-flash",
+			Success:           false,
+			Error:             &coreauth.Error{Code: "upstream_error", Message: "503 late", HTTPStatus: http.StatusServiceUnavailable},
+			CredentialVersion: 1,
+			RegistrationEpoch: 1,
+		})
+
+		store2 := NewFileTokenStore()
+		store2.SetBaseDir(dir)
+		exec2 := &workBuddyRestartExecutor{}
+		mgr2 := coreauth.NewManager(store2, nil, nil)
+		mgr2.RegisterExecutor(exec2)
+		if err := mgr2.Load(context.Background()); err != nil {
+			t.Fatalf("mgr2.Load(): %v", err)
+		}
+		loaded, ok := mgr2.GetByID(authID)
+		if !ok || !loaded.Disabled || loaded.Status != coreauth.StatusDisabled || loaded.StatusMessage != coreauth.AccountRestrictedMessage || !coreauth.IsAuthAccountRestricted(loaded) {
+			t.Fatalf("after healed restart = %+v, want disabled restricted", loaded)
+		}
+		_, _ = mgr2.Execute(context.Background(), []string{"workbuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if got := exec2.calls.Load(); got != 0 {
+			t.Fatalf("exec2 calls after healed restart = %d, want 0", got)
+		}
+	})
 }
