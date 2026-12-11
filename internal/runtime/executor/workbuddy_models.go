@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/workbuddy"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -24,8 +25,22 @@ var workBuddyModelPaths = []string{
 
 // FetchWorkBuddyModels discovers the global WorkBuddy catalog and falls back to the static snapshot.
 func FetchWorkBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
-	fallback := registry.GetWorkBuddyModels()
-	accessToken, userID, enterpriseID, domain := workBuddyCredentials(auth)
+	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.GlobalRegion, registry.GetWorkBuddyModels())
+}
+
+// FetchCodeBuddyModels discovers the China CodeBuddy CN catalog and falls back to the static snapshot.
+func FetchCodeBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
+	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.CNRegion, registry.GetCodeBuddyModels())
+}
+
+func fetchWorkBuddyModelsForRegion(
+	ctx context.Context,
+	auth *cliproxyauth.Auth,
+	cfg *config.Config,
+	region workbuddy.RegionConfig,
+	fallback []*registry.ModelInfo,
+) []*registry.ModelInfo {
+	accessToken, userID, enterpriseID, domain := workBuddyCredentialsForRegion(auth, region)
 	if accessToken == "" {
 		return fallback
 	}
@@ -35,10 +50,10 @@ func FetchWorkBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *con
 	ctx, cancel := context.WithTimeout(ctx, workBuddyModelsFetchTimeout)
 	defer cancel()
 	client := newProxyAwareHTTPClient(ctx, cfg, auth, 0)
-	exec := NewWorkBuddyExecutor(cfg)
+	exec := NewWorkBuddyExecutorForRegion(cfg, region)
 	var lastErr error
 	for _, path := range workBuddyModelPaths {
-		requestURL := strings.TrimRight(workBuddyBaseURL, "/") + path
+		requestURL := strings.TrimRight(exec.effectiveBaseURL(), "/") + path
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {
 			lastErr = err
@@ -60,14 +75,14 @@ func FetchWorkBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *con
 			lastErr = fmt.Errorf("status %d", resp.StatusCode)
 			continue
 		}
-		models := parseWorkBuddyModels(body)
+		models := parseWorkBuddyModelsForProvider(body, region.Provider)
 		if len(models) > 0 {
-			return registry.OverlayStaticMetadataWithRequiredIDs(models, fallback, workBuddyAliasBaseModelIDs(cfg))
+			return registry.OverlayStaticMetadataWithRequiredIDs(models, fallback, workBuddyAliasBaseModelIDsForProvider(cfg, region.Provider))
 		}
 		lastErr = fmt.Errorf("empty or malformed catalog")
 	}
 	if lastErr != nil {
-		log.Debugf("workbuddy: using static models after discovery failed: %v", lastErr)
+		log.Debugf("%s: using static models after discovery failed: %v", region.Provider, lastErr)
 	}
 	return fallback
 }
@@ -88,10 +103,14 @@ type workBuddyModelEntry struct {
 }
 
 func workBuddyAliasBaseModelIDs(cfg *config.Config) []string {
+	return workBuddyAliasBaseModelIDsForProvider(cfg, workBuddyAuthType)
+}
+
+func workBuddyAliasBaseModelIDsForProvider(cfg *config.Config, provider string) []string {
 	if cfg == nil {
 		return nil
 	}
-	aliases := cfg.OAuthModelAlias["workbuddy"]
+	aliases := cfg.OAuthModelAlias[provider]
 	if len(aliases) == 0 {
 		return nil
 	}
@@ -116,6 +135,13 @@ func workBuddyAliasBaseModelIDs(cfg *config.Config) []string {
 }
 
 func parseWorkBuddyModels(body []byte) []*registry.ModelInfo {
+	return parseWorkBuddyModelsForProvider(body, workBuddyAuthType)
+}
+
+func parseWorkBuddyModelsForProvider(body []byte, provider string) []*registry.ModelInfo {
+	if strings.TrimSpace(provider) == "" {
+		provider = workBuddyAuthType
+	}
 	var envelope struct {
 		Code int `json:"code"`
 		Data struct {
@@ -162,8 +188,8 @@ func parseWorkBuddyModels(body []byte) []*registry.ModelInfo {
 				ID:                  id,
 				Object:              "model",
 				Created:             time.Now().Unix(),
-				OwnedBy:             "workbuddy",
-				Type:                "workbuddy",
+				OwnedBy:             provider,
+				Type:                provider,
 				DisplayName:         displayName,
 				Name:                id,
 				Description:         entry.Description,
@@ -204,7 +230,7 @@ func parseWorkBuddyModels(body []byte) []*registry.ModelInfo {
 		}
 		seen[id] = struct{}{}
 		models = append(models, &registry.ModelInfo{
-			ID: id, Object: "model", Created: time.Now().Unix(), OwnedBy: "workbuddy", Type: "workbuddy",
+			ID: id, Object: "model", Created: time.Now().Unix(), OwnedBy: provider, Type: provider,
 			DisplayName: id, Name: id, SupportedEndpoints: []string{"/chat/completions"},
 		})
 	}
@@ -222,7 +248,8 @@ func workBuddyNonChatModel(id string, maxOutputTokens int, tags []string) bool {
 		return true
 	}
 	for _, tag := range tags {
-		if strings.EqualFold(strings.TrimSpace(tag), "text-to-image") {
+		t := strings.TrimSpace(tag)
+		if strings.EqualFold(t, "text-to-image") || strings.EqualFold(t, "image-to-image") {
 			return true
 		}
 	}

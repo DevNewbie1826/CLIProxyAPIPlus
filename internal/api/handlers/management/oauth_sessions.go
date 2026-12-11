@@ -441,6 +441,8 @@ func NormalizeOAuthProvider(provider string) (string, error) {
 		return "meta", nil
 	case "workbuddy":
 		return "workbuddy", nil
+	case "codebuddy":
+		return "codebuddy", nil
 	case "mimocode", "mimo-code":
 		return "mimocode", nil
 	default:

@@ -191,6 +191,12 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 			models = registry.GetWorkBuddyModels()
 		}
 		models = applyExcludedModels(models, excluded)
+	case "codebuddy":
+		models = executor.FetchCodeBuddyModels(ctx, a, s.cfg)
+		if len(models) == 0 {
+			models = registry.GetCodeBuddyModels()
+		}
+		models = applyExcludedModels(models, excluded)
 	case "kilo", "kilocode":
 		models = executor.FetchKiloModels(ctx, a, s.cfg)
 		if len(models) == 0 {

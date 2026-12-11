@@ -24,11 +24,17 @@ func (e fakeWorkBuddyRestrictedErr) IsAccountRestricted() bool { return e.accoun
 func (e fakeWorkBuddyRestrictedErr) IsRequestScoped() bool     { return e.requestScoped }
 
 type fakeWorkBuddyExecutor struct {
-	calls atomic.Int32
-	err   error
+	provider string
+	calls    atomic.Int32
+	err      error
 }
 
-func (e *fakeWorkBuddyExecutor) Identifier() string { return "workbuddy" }
+func (e *fakeWorkBuddyExecutor) Identifier() string {
+	if e.provider != "" {
+		return e.provider
+	}
+	return "workbuddy"
+}
 func (e *fakeWorkBuddyExecutor) Execute(_ context.Context, _ *Auth, _ cliproxyexecutor.Request, _ cliproxyexecutor.Options) (cliproxyexecutor.Response, error) {
 	e.calls.Add(1)
 	return cliproxyexecutor.Response{}, e.err
@@ -371,6 +377,75 @@ func TestWorkBuddy11140AllowsRetryRoundAndRouteFallbackToHealthyAuth(t *testing.
 		}
 		if got := exec.healthyCalls.Load(); got != 1 {
 			t.Fatalf("healthy calls = %d, want 1", got)
+		}
+	})
+}
+
+func TestCodeBuddyCN11140And11128Handling(t *testing.T) {
+	t.Run("11140 disables only restricted CN auth and never retries", func(t *testing.T) {
+		exec := &fakeWorkBuddyExecutor{
+			provider: "codebuddy",
+			err: fakeWorkBuddyRestrictedErr{
+				code:              http.StatusForbidden,
+				msg:               `{"code":11140,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`,
+				accountRestricted: true,
+			},
+		}
+		mgr := NewManager(nil, nil, nil)
+		mgr.RegisterExecutor(exec)
+		authRec := &Auth{ID: "cbcn-11140", Provider: "codebuddy", Status: StatusActive}
+		if _, err := mgr.Register(context.Background(), authRec); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(authRec.ID, "codebuddy", []*registry.ModelInfo{{
+			ID: "deepseek-v4.1-flash", Type: "codebuddy", OwnedBy: "codebuddy",
+		}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authRec.ID) })
+
+		_, err := mgr.Execute(context.Background(), []string{"codebuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if err == nil {
+			t.Fatal("Execute() = nil, want 11140 error")
+		}
+		if got := exec.calls.Load(); got != 1 {
+			t.Fatalf("calls = %d, want 1", got)
+		}
+		stored, ok := mgr.GetByID(authRec.ID)
+		if !ok || !stored.Disabled || stored.Status != StatusDisabled || stored.StatusMessage != AccountRestrictedMessage {
+			t.Fatalf("stored = %+v, want disabled with restricted message", stored)
+		}
+		_, _ = mgr.Execute(context.Background(), []string{"codebuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if got := exec.calls.Load(); got != 1 {
+			t.Fatalf("calls after second request = %d, want 1 (never call restricted CN account)", got)
+		}
+	})
+
+	t.Run("11128 applies zero penalty on CN auth", func(t *testing.T) {
+		exec := &fakeWorkBuddyExecutor{
+			provider: "codebuddy",
+			err: fakeWorkBuddyRestrictedErr{
+				code:          http.StatusBadRequest,
+				msg:           `{"code":11128,"error_code":"request_scoped","message":"request blocked by upstream channel check"}`,
+				requestScoped: true,
+			},
+		}
+		mgr := NewManager(nil, nil, nil)
+		mgr.RegisterExecutor(exec)
+		authRec := &Auth{ID: "cbcn-11128", Provider: "codebuddy", Status: StatusActive}
+		if _, err := mgr.Register(context.Background(), authRec); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		registry.GetGlobalRegistry().RegisterClient(authRec.ID, "codebuddy", []*registry.ModelInfo{{
+			ID: "deepseek-v4.1-flash", Type: "codebuddy", OwnedBy: "codebuddy",
+		}})
+		t.Cleanup(func() { registry.GetGlobalRegistry().UnregisterClient(authRec.ID) })
+
+		_, err := mgr.Execute(context.Background(), []string{"codebuddy"}, cliproxyexecutor.Request{Model: "deepseek-v4.1-flash"}, cliproxyexecutor.Options{})
+		if err == nil {
+			t.Fatal("Execute() = nil, want 11128 error")
+		}
+		stored, ok := mgr.GetByID(authRec.ID)
+		if !ok || stored.Disabled || stored.Unavailable || stored.Status == StatusDisabled || !stored.NextRetryAfter.IsZero() {
+			t.Fatalf("CN 11128 must not penalize auth: %+v", stored)
 		}
 	})
 }
