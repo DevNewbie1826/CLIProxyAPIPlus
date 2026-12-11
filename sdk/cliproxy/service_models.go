@@ -186,13 +186,27 @@ func (s *Service) registerModelsForAuthWithConfigAndCache(ctx context.Context, c
 		models = executor.FetchClineModels(ctx, a, s.cfg)
 		models = applyExcludedModels(models, excluded)
 	case "workbuddy":
-		models = executor.FetchWorkBuddyModels(ctx, a, s.cfg)
+		shouldAbort := func() bool {
+			if s == nil || s.coreManager == nil {
+				return false
+			}
+			cur, ok := s.coreManager.GetByID(a.ID)
+			return ok && cur != nil && (cur.Disabled || coreauth.IsAuthAccountRestricted(cur))
+		}
+		models = executor.FetchWorkBuddyModelsWithAbort(ctx, a, cfg, shouldAbort)
 		if len(models) == 0 {
 			models = registry.GetWorkBuddyModels()
 		}
 		models = applyExcludedModels(models, excluded)
 	case "codebuddy":
-		models = executor.FetchCodeBuddyModels(ctx, a, s.cfg)
+		shouldAbort := func() bool {
+			if s == nil || s.coreManager == nil {
+				return false
+			}
+			cur, ok := s.coreManager.GetByID(a.ID)
+			return ok && cur != nil && (cur.Disabled || coreauth.IsAuthAccountRestricted(cur))
+		}
+		models = executor.FetchCodeBuddyModelsWithAbort(ctx, a, cfg, shouldAbort)
 		if len(models) == 0 {
 			models = registry.GetCodeBuddyModels()
 		}

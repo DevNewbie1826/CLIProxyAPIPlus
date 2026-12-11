@@ -25,12 +25,24 @@ var workBuddyModelPaths = []string{
 
 // FetchWorkBuddyModels discovers the global WorkBuddy catalog and falls back to the static snapshot.
 func FetchWorkBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
-	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.GlobalRegion, registry.GetWorkBuddyModels())
+	return FetchWorkBuddyModelsWithAbort(ctx, auth, cfg, nil)
+}
+
+// FetchWorkBuddyModelsWithAbort discovers the global WorkBuddy catalog, stopping before any
+// attempt if shouldAbort reports that the account has been disabled or restricted.
+func FetchWorkBuddyModelsWithAbort(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, shouldAbort func() bool) []*registry.ModelInfo {
+	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.GlobalRegion, registry.GetWorkBuddyModels(), shouldAbort)
 }
 
 // FetchCodeBuddyModels discovers the China CodeBuddy CN catalog and falls back to the static snapshot.
 func FetchCodeBuddyModels(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config) []*registry.ModelInfo {
-	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.CNRegion, registry.GetCodeBuddyModels())
+	return FetchCodeBuddyModelsWithAbort(ctx, auth, cfg, nil)
+}
+
+// FetchCodeBuddyModelsWithAbort discovers the China CodeBuddy CN catalog, stopping before any
+// attempt if shouldAbort reports that the account has been disabled or restricted.
+func FetchCodeBuddyModelsWithAbort(ctx context.Context, auth *cliproxyauth.Auth, cfg *config.Config, shouldAbort func() bool) []*registry.ModelInfo {
+	return fetchWorkBuddyModelsForRegion(ctx, auth, cfg, workbuddy.CNRegion, registry.GetCodeBuddyModels(), shouldAbort)
 }
 
 func fetchWorkBuddyModelsForRegion(
@@ -39,7 +51,11 @@ func fetchWorkBuddyModelsForRegion(
 	cfg *config.Config,
 	region workbuddy.RegionConfig,
 	fallback []*registry.ModelInfo,
+	shouldAbort func() bool,
 ) []*registry.ModelInfo {
+	if auth == nil || auth.Disabled || cliproxyauth.IsAuthAccountRestricted(auth) {
+		return fallback
+	}
 	accessToken, userID, enterpriseID, domain := workBuddyCredentialsForRegion(auth, region)
 	if accessToken == "" {
 		return fallback
@@ -53,6 +69,9 @@ func fetchWorkBuddyModelsForRegion(
 	exec := NewWorkBuddyExecutorForRegion(cfg, region)
 	var lastErr error
 	for _, path := range workBuddyModelPaths {
+		if shouldAbort != nil && shouldAbort() {
+			return fallback
+		}
 		requestURL := strings.TrimRight(exec.effectiveBaseURL(), "/") + path
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, requestURL, nil)
 		if err != nil {

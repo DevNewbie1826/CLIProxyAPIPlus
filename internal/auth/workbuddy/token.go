@@ -15,7 +15,7 @@ import (
 type TokenStorage struct {
 	AccessToken      string         `json:"access_token"`
 	RefreshToken     string         `json:"refresh_token"`
-	ExpiresIn        int64          `json:"expires_in,omitempty"`
+	ExpiresIn        int64          `json:"-"`
 	ExpiresAt        int64          `json:"expires_at"`
 	RefreshExpiresIn int64          `json:"refresh_expires_in,omitempty"`
 	TokenType        string         `json:"token_type,omitempty"`

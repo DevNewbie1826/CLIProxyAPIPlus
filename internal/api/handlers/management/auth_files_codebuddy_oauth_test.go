@@ -137,3 +137,48 @@ func TestRequestCodeBuddyTokenCompletesCNOAuthSession(t *testing.T) {
 		t.Fatalf("saved auth file = %#v, want codebuddy/cn/www.codebuddy.cn/cn-uid-42", saved)
 	}
 }
+
+func TestStartOAuthV8DispatchesCodeBuddyCN(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	replaceOAuthSessionStoreForTest(t, newOAuthSessionStore(time.Minute))
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v2/plugin/auth/state" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"state":   "v8-cbcn-state",
+					"authUrl": "https://copilot.tencent.com/login?platform=CLI&state=v8-cbcn-state",
+				},
+			})
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	t.Cleanup(server.Close)
+
+	prevRegion := workbuddyauth.CNRegion
+	workbuddyauth.CNRegion.BaseURL = server.URL
+	t.Cleanup(func() { workbuddyauth.CNRegion = prevRegion })
+
+	h := NewHandler(&config.Config{AuthDir: t.TempDir()}, "", nil)
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/v8/management/oauth/auth-url?provider=codebuddy", nil)
+	h.StartOAuthV8(ctx)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("StartOAuthV8(codebuddy) status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	var resp map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if state, _ := resp["state"].(string); !strings.HasPrefix(state, "codebuddy-") {
+		t.Fatalf("state = %q, want codebuddy-* prefix", state)
+	}
+	if state, _ := resp["state"].(string); state != "" {
+		_ = CancelOAuthSession(state)
+	}
+}

@@ -2165,7 +2165,7 @@ func (h *Handler) requestWorkBuddyRegionToken(c *gin.Context, region workbuddyau
 			"device_token":  storage.DeviceToken,
 			"auth_kind":     "oauth",
 		}
-		if storage.ExpiresIn > 0 {
+		if region.Realm == "cn" && storage.ExpiresIn > 0 {
 			metadata["expires_in"] = storage.ExpiresIn
 		}
 		if region.Realm == "cn" && storage.UserID != "" {

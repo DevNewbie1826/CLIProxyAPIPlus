@@ -93,6 +93,12 @@ func NewWorkBuddyAuthWithClient(cfg *config.Config, httpClient *http.Client, bas
 }
 
 func (a *WorkBuddyAuth) effectiveRegion() RegionConfig {
+	if a == nil {
+		return GlobalRegion
+	}
+	if a.region.Provider != "" && a.region.Realm != "" && a.region.BaseURL != "" && a.region.DefaultDomain != "" && a.region.CLIVersion != "" && a.region.UserAgent != "" && a.region.AuthUserAgent != "" {
+		return a.region
+	}
 	return normalizeRegion(a.region)
 }
 
@@ -332,6 +338,9 @@ func (a *WorkBuddyAuth) RefreshToken(ctx context.Context, accessToken, refreshTo
 	if err != nil {
 		return nil, fmt.Errorf("%s: failed to read refresh response: %w", region.Provider, err)
 	}
+	if isWorkBuddyRefreshRestrictedCode(bodyBytes) {
+		return nil, accountRestrictedRefreshError{provider: region.Provider}
+	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		return nil, fmt.Errorf("%s: refresh token rejected (status %d)", region.Provider, resp.StatusCode)
 	}
@@ -426,4 +435,49 @@ func valueOrDefault(value, fallback string) string {
 		return fallback
 	}
 	return value
+}
+
+const codeAccountRestricted = 11140
+
+type accountRestrictedRefreshError struct {
+	provider string
+}
+
+func (e accountRestrictedRefreshError) Error() string {
+	return fmt.Sprintf(`{"code":%d,"error_code":"workbuddy_account_restricted","message":"restricted, appeal via SUBMIT_FEEDBACK","actions":["SUBMIT_FEEDBACK"]}`, codeAccountRestricted)
+}
+func (accountRestrictedRefreshError) StatusCode() int           { return http.StatusForbidden }
+func (accountRestrictedRefreshError) IsAccountRestricted() bool { return true }
+
+func isWorkBuddyRefreshRestrictedCode(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	var envelope struct {
+		Code  json.RawMessage `json:"code"`
+		Error *struct {
+			Code json.RawMessage `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return false
+	}
+	check := func(raw json.RawMessage) bool {
+		if len(raw) == 0 {
+			return false
+		}
+		var n int
+		if err := json.Unmarshal(raw, &n); err == nil {
+			return n == codeAccountRestricted
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return strings.TrimSpace(s) == "11140"
+		}
+		return false
+	}
+	if check(envelope.Code) {
+		return true
+	}
+	return envelope.Error != nil && check(envelope.Error.Code)
 }

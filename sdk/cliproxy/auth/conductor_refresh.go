@@ -772,6 +772,30 @@ func (m *Manager) refreshAuthForRequestAtEpoch(ctx context.Context, id, failedAc
 				m.queueRefreshUnschedule(id)
 				return nil, err
 			}
+			if IsAccountRestrictedError(err) {
+				current.Generation++
+				current.UpdatedAt = now
+				current.Disabled = true
+				current.Status = StatusDisabled
+				current.Unavailable = true
+				current.StatusMessage = AccountRestrictedMessage
+				SyncDisabledStatusMetadata(current)
+				current.LastError = resultErrorFromError(err)
+				current.NextRetryAfter = time.Time{}
+				current.NextRefreshAfter = time.Time{}
+				current.RefreshFailures = 0
+				current.Quota.Exceeded = false
+				current.Quota.Reason = ErrorCodeAccountRestricted
+				current.Quota.NextRecoverAt = time.Time{}
+				_ = m.persistLocked(context.WithoutCancel(ctx), current)
+				m.auths[id] = current
+				if m.scheduler != nil {
+					m.scheduler.upsertAuth(current.Clone())
+				}
+				m.mu.Unlock()
+				m.queueRefreshUnschedule(id)
+				return nil, err
+			}
 			if hasUnauthorizedAuthFailure(current) && !forceRefresh {
 				m.mu.Unlock()
 				return nil, err

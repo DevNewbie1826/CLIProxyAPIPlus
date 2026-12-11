@@ -126,3 +126,33 @@ func TestFetchAuthStateUsesCNRegionHeadersAndPersistsCNTokenStorage(t *testing.T
 		t.Fatalf("saved CN identity = %#v", saved)
 	}
 }
+
+func TestWorkBuddyRefreshTokenClassifies11140AsAccountRestricted(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{name: "http_403_11140", status: http.StatusForbidden, body: `{"code":11140,"msg":"account restricted"}`},
+		{name: "http_200_11140", status: http.StatusOK, body: `{"code":11140,"msg":"account restricted"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+			authSvc := NewWorkBuddyAuthWithClient(nil, server.Client(), server.URL, CNRegion)
+			_, err := authSvc.RefreshToken(context.Background(), "at", "rt", "uid", CNRegion.DefaultDomain)
+			if err == nil {
+				t.Fatal("RefreshToken() = nil, want restricted error")
+			}
+			type restrictedErr interface{ IsAccountRestricted() bool }
+			re, ok := err.(restrictedErr)
+			if !ok || !re.IsAccountRestricted() {
+				t.Fatalf("err = %T (%v), want IsAccountRestricted()==true", err, err)
+			}
+		})
+	}
+}

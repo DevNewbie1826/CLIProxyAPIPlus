@@ -401,9 +401,6 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 	}
 	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayloadSource, true)
 	translated := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
-	scrubbed, _ := helps.ScrubWorkBuddyBlockedTokens(translated)
-	requestedModel := payloadRequestedModel(opts, req.Model)
-	translated = helps.ApplyPayloadConfigWithRootAndMirror(e.cfg, baseModel, to.String(), "", translated, scrubbed, originalTranslated, requestedModel, "")
 	var supportedEfforts []string
 	defaultEffort := ""
 	provider := e.Identifier()
@@ -411,8 +408,11 @@ func (e *WorkBuddyExecutor) translatePayload(ctx context.Context, req cliproxyex
 		supportedEfforts = modelInfo.Thinking.Levels
 		defaultEffort = modelInfo.Thinking.DefaultEffort
 	}
-	translated, _ = helps.NormalizeWorkBuddyPayloadWithoutScrub(translated, supportedEfforts, defaultEffort)
-	return ensureWorkBuddySystemMessage(translated), nil
+	normalized, _ := helps.NormalizeWorkBuddyPayloadWithoutScrub(translated, supportedEfforts, defaultEffort)
+	normalized = ensureWorkBuddySystemMessage(normalized)
+	scrubbed, _ := helps.ScrubWorkBuddyBlockedTokens(normalized)
+	requestedModel := payloadRequestedModel(opts, req.Model)
+	return helps.ApplyPayloadConfigWithRootAndMirror(e.cfg, baseModel, to.String(), "", normalized, scrubbed, originalTranslated, requestedModel, ""), nil
 }
 
 // ensureWorkBuddySystemMessage prepends the neutral system message the WorkBuddy
@@ -544,6 +544,7 @@ func (e *WorkBuddyExecutor) ExecuteStream(ctx context.Context, auth *cliproxyaut
 		}()
 
 		emitErr := func(errCode error) {
+			reporter.publishFailure(ctx)
 			cliproxyauth.NotifyAccountRestricted(ctx, errCode)
 			select {
 			case out <- cliproxyexecutor.StreamChunk{Err: errCode}:

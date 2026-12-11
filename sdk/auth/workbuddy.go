@@ -115,7 +115,7 @@ func loginWorkBuddyRegion(ctx context.Context, cfg *config.Config, opts *LoginOp
 		"device_token":  storage.DeviceToken,
 		"auth_kind":     "oauth",
 	}
-	if storage.ExpiresIn > 0 {
+	if region.Realm == "cn" && storage.ExpiresIn > 0 {
 		metadata["expires_in"] = storage.ExpiresIn
 	}
 	if provider == workbuddy.CNRegion.Provider && storage.UserID != "" {

@@ -313,3 +313,71 @@ func TestFetchCodeBuddyModelsUsesCNEndpointAndFiltersImageModels(t *testing.T) {
 		t.Fatalf("fallback models = %#v, want non-empty codebuddy models", fallback)
 	}
 }
+
+func TestFetchCodeBuddyModelsAbortsBeforeSecondPathWhenRestricted(t *testing.T) {
+	calls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	prev := codeBuddyBaseURL
+	codeBuddyBaseURL = server.URL
+	t.Cleanup(func() {
+		codeBuddyBaseURL = prev
+		server.Close()
+	})
+
+	restricted := false
+	models := FetchCodeBuddyModelsWithAbort(context.Background(), codeBuddyCNTestAuth(), &config.Config{}, func() bool {
+		if calls >= 1 {
+			restricted = true
+		}
+		return restricted
+	})
+	if calls != 1 {
+		t.Fatalf("catalog calls = %d, want 1 (must abort before 2nd path once restricted)", calls)
+	}
+	if len(models) == 0 || models[0].Type != "codebuddy" {
+		t.Fatalf("fallback models = %#v, want static codebuddy catalog", models)
+	}
+}
+
+func TestCodeBuddyTranslatePayloadFillsStreamOptionsUsageAndRespectsFilter(t *testing.T) {
+	payload := []byte(`{"model":"hy3","stream_options":{},"messages":[{"role":"user","content":"hi"}]}`)
+	out, err := NewCodeBuddyExecutor(&config.Config{}).translatePayload(context.Background(), cliproxyexecutor.Request{
+		Model: "hy3", Payload: payload,
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai"), OriginalRequest: payload}, "hy3")
+	if err != nil {
+		t.Fatalf("translatePayload() error = %v", err)
+	}
+	var obj map[string]any
+	if err := json.Unmarshal(out, &obj); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	so, _ := obj["stream_options"].(map[string]any)
+	if so["include_usage"] != true {
+		t.Fatalf("stream_options = %#v, want include_usage=true when empty object passed", obj["stream_options"])
+	}
+
+	cfgWithFilter := &config.Config{
+		Payload: config.PayloadConfig{
+			Filter: []config.PayloadFilterRule{{
+				Models: []config.PayloadModelRule{{Name: "hy3", Protocol: "openai"}},
+				Params: []string{"stream_options"},
+			}},
+		},
+	}
+	filteredOut, err := NewCodeBuddyExecutor(cfgWithFilter).translatePayload(context.Background(), cliproxyexecutor.Request{
+		Model: "hy3", Payload: payload,
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai"), OriginalRequest: payload}, "hy3")
+	if err != nil {
+		t.Fatalf("translatePayload(filter) error = %v", err)
+	}
+	var filteredObj map[string]any
+	if err := json.Unmarshal(filteredOut, &filteredObj); err != nil {
+		t.Fatalf("unmarshal filtered: %v", err)
+	}
+	if _, exists := filteredObj["stream_options"]; exists {
+		t.Fatalf("stream_options was restored after payload.filter removal: %s", filteredOut)
+	}
+}
